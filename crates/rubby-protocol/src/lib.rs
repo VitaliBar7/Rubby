@@ -14,4 +14,4 @@ pub use layout::{
 pub use messages::{
     ClientKind, Envelope, Message, PROTOCOL_VERSION, PaneActivity, PaneInfo, PaneSnapshot,
 };
-pub use paths::{endpoint_name, layout_path, runtime_dir, token_path};
+pub use paths::{endpoint_name, instance_mutex_name, layout_path, runtime_dir, token_path};

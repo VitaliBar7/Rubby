@@ -13,6 +13,13 @@ use rubby_protocol::{
     ClientKind, Envelope, LayoutSnapshot, Message, PROTOCOL_VERSION, PaneInfo, PaneSnapshot,
 };
 
+pub struct AttachedSession {
+    pub client: DaemonClient,
+    pub panes: Vec<PaneInfo>,
+    pub layout: Option<LayoutSnapshot>,
+    pub snapshots: Vec<PaneSnapshot>,
+}
+
 pub struct DaemonClient {
     conn: Arc<FramedConn>,
     pending: Arc<Mutex<std::collections::HashMap<u64, Sender<Message>>>>,
@@ -30,7 +37,9 @@ impl DaemonClient {
         }) {
             return Ok(client);
         }
-        spawn_daemon()?;
+        if !LocalStream::endpoint_ready() {
+            spawn_daemon()?;
+        }
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut delay = 50;
         loop {
@@ -52,7 +61,8 @@ impl DaemonClient {
 
     fn connect_with(on_event: impl Fn() + Send + 'static) -> Result<Self, String> {
         let stream = LocalStream::connect().map_err(|err| format!("connect rubbyd: {err}"))?;
-        let conn = Arc::new(FramedConn::new(stream));
+        let conn =
+            Arc::new(FramedConn::new(stream).map_err(|err| format!("ipc stream: {err}"))?);
         let pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (event_tx, events) = mpsc::channel();
         let alive = Arc::new(Mutex::new(true));
@@ -158,6 +168,25 @@ impl DaemonClient {
             },
             false,
         );
+    }
+
+    pub fn attach_and_snapshot(
+        mut self,
+        scrollback_lines: usize,
+    ) -> Result<AttachedSession, String> {
+        let (panes, layout) = self.attach()?;
+        let mut snapshots = Vec::new();
+        for pane in &panes {
+            if let Ok(snapshot) = self.snapshot(pane.pane_id, scrollback_lines) {
+                snapshots.push(snapshot);
+            }
+        }
+        Ok(AttachedSession {
+            client: self,
+            panes,
+            layout,
+            snapshots,
+        })
     }
 
     pub fn snapshot(

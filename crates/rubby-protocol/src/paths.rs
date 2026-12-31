@@ -30,6 +30,14 @@ pub fn endpoint_name() -> String {
     default_endpoint()
 }
 
+pub fn instance_mutex_name() -> String {
+    let safe: String = endpoint_name()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    format!(r"Local\rubbyd-{safe}")
+}
+
 pub fn ensure_runtime_dir() -> Result<PathBuf, String> {
     let dir = runtime_dir();
     fs::create_dir_all(&dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;

@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::TryRecvError;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rubby_protocol::{LayoutSnapshot, PaneActivity, PaneInfo, PaneSnapshot};
 
 use crate::cwd::take_cwd;
 use crate::layout_store::{load_layout, save_layout};
+use crate::proc::{descendant_commands, process_table};
 use crate::pty::{PtyEvent, PtySession, default_shell, default_shell_args};
 use crate::status::classify;
+
+const FOREGROUND_SCAN_EVERY: Duration = Duration::from_millis(400);
 
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 const MIN_LOG_BYTES: usize = 64 * 1024;
@@ -28,6 +31,7 @@ pub struct DaemonPane {
     pub exited: bool,
     pub error: Option<String>,
     pub status: PaneActivity,
+    pub foreground: Option<String>,
     log: Vec<u8>,
     log_limit: usize,
     last_output: Option<Instant>,
@@ -50,6 +54,7 @@ impl DaemonPane {
             cols: self.cols,
             rows: self.rows,
             seq: self.seq,
+            foreground: self.foreground.clone(),
         }
     }
 
@@ -100,6 +105,7 @@ pub struct SessionHost {
     panes: HashMap<u64, DaemonPane>,
     layout: Option<LayoutSnapshot>,
     revision: u64,
+    last_foreground_scan: Instant,
 }
 
 impl SessionHost {
@@ -108,6 +114,9 @@ impl SessionHost {
             panes: HashMap::new(),
             layout: load_layout(),
             revision: 0,
+            last_foreground_scan: Instant::now()
+                .checked_sub(FOREGROUND_SCAN_EVERY)
+                .unwrap_or_else(Instant::now),
         }
     }
 
@@ -190,6 +199,7 @@ impl SessionHost {
             exited: false,
             error: None,
             status: PaneActivity::Running,
+            foreground: None,
             log: Vec::new(),
             log_limit: log_limit(scrollback_lines),
             last_output: None,
@@ -270,6 +280,13 @@ impl SessionHost {
     pub fn poll(&mut self) -> (Vec<(u64, u64, Vec<u8>)>, Vec<PaneInfo>) {
         let mut batches = Vec::new();
         let mut changed = Vec::new();
+        let scan_foreground = self.last_foreground_scan.elapsed() >= FOREGROUND_SCAN_EVERY;
+        let process_snapshot = if scan_foreground {
+            self.last_foreground_scan = Instant::now();
+            Some(process_table())
+        } else {
+            None
+        };
         let ids: Vec<u64> = self.panes.keys().copied().collect();
         for id in ids {
             let Some(pane) = self.panes.get_mut(&id) else {
@@ -280,7 +297,9 @@ impl SessionHost {
                 pane.exited,
                 pane.title.clone(),
                 pane.cwd.clone(),
+                pane.foreground.clone(),
             );
+            let mut combined = Vec::new();
             loop {
                 let event = match pane.pty.as_ref() {
                     Some(pty) => pty.try_recv(),
@@ -289,7 +308,7 @@ impl SessionHost {
                 match event {
                     Ok(PtyEvent::Output(bytes)) => {
                         pane.append_output(&bytes);
-                        batches.push((pane.id, pane.seq, bytes));
+                        combined.extend_from_slice(&bytes);
                     }
                     Ok(PtyEvent::Closed) => {
                         pane.exited = true;
@@ -302,10 +321,20 @@ impl SessionHost {
                     }
                 }
             }
+            if !combined.is_empty() {
+                batches.push((pane.id, pane.seq, combined));
+            }
             if let Some(pty) = pane.pty.as_mut()
                 && pty.child_exited()
             {
                 pane.exited = true;
+            }
+            if let Some(table) = process_snapshot.as_ref() {
+                pane.foreground = pane
+                    .pty
+                    .as_ref()
+                    .and_then(PtySession::process_id)
+                    .and_then(|pid| descendant_commands(pid, table));
             }
             pane.refresh_status();
             if before
@@ -314,6 +343,7 @@ impl SessionHost {
                     pane.exited,
                     pane.title.clone(),
                     pane.cwd.clone(),
+                    pane.foreground.clone(),
                 )
             {
                 changed.push(pane.info());

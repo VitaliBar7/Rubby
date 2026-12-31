@@ -2,6 +2,7 @@
 //! repaint only when the PTY reader reports new output or the cursor blinks.
 
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use rubby_protocol::Message;
 use crate::claude_link::{self, ClaudeLink, ClaudeMenu, ClaudeMenuAction};
 use crate::clipboard;
 use crate::config::{AppConfig, CursorStyle, ThemePreset, editor_label};
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{AttachedSession, DaemonClient};
 use crate::icons::{self, Icon};
 use crate::links;
 use crate::palette::{self, PaletteCommand, PaletteItem, PaletteState};
@@ -67,6 +68,7 @@ pub struct RubbyApp {
     applied_title: String,
     content_rect: Rect,
     client: Option<DaemonClient>,
+    connect_rx: Option<Receiver<Result<AttachedSession, String>>>,
     detached: bool,
     last_reconnect: Option<std::time::Instant>,
     pane_drag: Option<u64>,
@@ -176,6 +178,7 @@ impl RubbyApp {
             applied_title: String::new(),
             content_rect: Rect::NOTHING,
             client: None,
+            connect_rx: None,
             detached: false,
             last_reconnect: None,
             pane_drag: None,
@@ -205,7 +208,7 @@ impl RubbyApp {
             split_drag: None,
         };
         app.profiles = profiles::detect_profiles();
-        app.connect_and_hydrate(Some(&cc.egui_ctx));
+        app.set_notice("Connecting to rubbyd…".into());
         app
     }
 
@@ -216,33 +219,11 @@ impl RubbyApp {
         }
     }
 
-    fn connect_and_hydrate(&mut self, ctx: Option<&egui::Context>) {
-        let on_event = ctx.cloned();
-        match DaemonClient::connect_or_spawn(move || {
-            if let Some(ctx) = &on_event {
-                ctx.request_repaint();
-            }
-        }) {
-            Ok(mut client) => match client.attach() {
-                Ok((panes, layout)) => {
-                    self.client = Some(client);
-                    self.hydrate_from_daemon(panes, layout);
-                    self.clear_notice();
-                }
-                Err(err) => {
-                    self.set_notice(format!("rubbyd attach failed: {err}"));
-                }
-            },
-            Err(err) => {
-                self.set_notice(format!("Could not reach rubbyd: {err}"));
-            }
-        }
-    }
-
     fn hydrate_from_daemon(
         &mut self,
         panes: Vec<rubby_protocol::PaneInfo>,
         layout: Option<rubby_protocol::LayoutSnapshot>,
+        snapshots: Vec<rubby_protocol::PaneSnapshot>,
     ) {
         if panes.is_empty() {
             if layout.as_ref().is_some_and(|layout| layout.tabs.is_empty()) {
@@ -256,6 +237,10 @@ impl RubbyApp {
         }
 
         let mut local_panes = Vec::new();
+        let mut snapshots: std::collections::HashMap<u64, rubby_protocol::PaneSnapshot> = snapshots
+            .into_iter()
+            .map(|snapshot| (snapshot.pane_id, snapshot))
+            .collect();
         for info in panes {
             let (cols, rows) = (info.cols.max(2), info.rows.max(1));
             let mut pane = Pane::local(
@@ -272,16 +257,17 @@ impl RubbyApp {
             pane.exited = info.exited;
             pane.error = info.error;
             pane.status = info.status;
-            if let Some(client) = self.client.as_mut()
-                && let Ok(snapshot) = client.snapshot(info.pane_id, self.applied.scrollback_lines)
-            {
+            pane.foreground = info.foreground.clone();
+            if let Some(snapshot) = snapshots.remove(&info.pane_id) {
                 let replies = pane.rehydrate(&snapshot.output, snapshot.seq, &self.applied);
                 pane.status = snapshot.status;
                 pane.exited = snapshot.exited;
                 if !snapshot.title.trim().is_empty() {
                     pane.title = snapshot.title;
                 }
-                if !replies.is_empty() {
+                if !replies.is_empty()
+                    && let Some(client) = self.client.as_mut()
+                {
                     client.send_input(info.pane_id, replies);
                 }
             }
@@ -619,6 +605,10 @@ impl RubbyApp {
         if self.client.as_ref().is_some_and(DaemonClient::is_connected) {
             return;
         }
+        if self.connect_rx.is_some() {
+            self.poll_connect(ctx);
+            return;
+        }
         let due = self
             .last_reconnect
             .map(|stamp| stamp.elapsed() >= Duration::from_millis(250))
@@ -628,14 +618,54 @@ impl RubbyApp {
             return;
         }
         self.last_reconnect = Some(std::time::Instant::now());
-        self.set_notice("Reconnecting to rubbyd…".into());
-        self.client = None;
-        self.connect_and_hydrate(Some(ctx));
-        if self.client.is_some() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        self.set_notice("Connecting to rubbyd…".into());
+        self.begin_connect(ctx);
+    }
+
+    fn begin_connect(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on_event = ctx.clone();
+        let scrollback_lines = self.applied.scrollback_lines;
+        std::thread::spawn(move || {
+            let wake = on_event.clone();
+            let result = DaemonClient::connect_or_spawn(move || wake.request_repaint())
+                .and_then(|client| client.attach_and_snapshot(scrollback_lines));
+            let _ = tx.send(result);
+            on_event.request_repaint();
+        });
+        self.connect_rx = Some(rx);
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn poll_connect(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.connect_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(session)) => {
+                self.connect_rx = None;
+                self.finish_connect(session);
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                self.connect_rx = None;
+                self.set_notice(format!("Could not reach rubbyd: {err}"));
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.connect_rx = None;
+                self.set_notice("Could not reach rubbyd.".into());
+            }
         }
+    }
+
+    fn finish_connect(&mut self, session: AttachedSession) {
+        self.client = Some(session.client);
+        self.hydrate_from_daemon(session.panes, session.layout, session.snapshots);
+        self.clear_notice();
     }
 
     fn drain_pty(&mut self, ctx: Option<&egui::Context>) {
@@ -643,14 +673,23 @@ impl RubbyApp {
             self.ensure_connected(ctx);
         }
         let mut pending_replies = Vec::new();
+        let mut drained_events = 0usize;
+        let mut drained_bytes = 0usize;
+        const MAX_EVENTS_PER_FRAME: usize = 24;
+        const MAX_BYTES_PER_FRAME: usize = 192 * 1024;
 
-        while let Some(event) = self.client.as_ref().and_then(DaemonClient::try_event) {
+        while drained_events < MAX_EVENTS_PER_FRAME && drained_bytes < MAX_BYTES_PER_FRAME {
+            let Some(event) = self.client.as_ref().and_then(DaemonClient::try_event) else {
+                break;
+            };
+            drained_events += 1;
             match event {
                 Message::OutputBatch {
                     pane_id,
                     seq,
                     bytes,
                 } => {
+                    drained_bytes = drained_bytes.saturating_add(bytes.len());
                     if let Some(pane) = self.pane_any_mut(pane_id) {
                         let replies = pane.apply_output(seq, &bytes);
                         if !replies.is_empty() {
@@ -675,6 +714,7 @@ impl RubbyApp {
                         pane.status = info.status;
                         pane.exited = info.exited;
                         pane.error = info.error;
+                        pane.foreground = info.foreground;
                         if info.cwd.is_some() {
                             pane.cwd = info.cwd;
                         }
@@ -687,6 +727,12 @@ impl RubbyApp {
                 }
                 _ => {}
             }
+        }
+
+        if (drained_events >= MAX_EVENTS_PER_FRAME || drained_bytes >= MAX_BYTES_PER_FRAME)
+            && let Some(ctx) = ctx
+        {
+            ctx.request_repaint();
         }
 
         if let Some(client) = self.client.as_mut() {
@@ -2066,11 +2112,8 @@ impl RubbyApp {
         cell: Vec2,
     ) -> Option<(usize, usize, bool)> {
         let (visual_col, row, right) = cell_at(rect, pos, cell)?;
-        let snapshot = self.pane_any(pane_id)?.terminal.snapshot();
-        if row >= snapshot.rows {
-            return Some((visual_col, row, right));
-        }
-        let col = crate::bidi::logical_col_for_snapshot(&snapshot, row, visual_col);
+        let cells = self.pane_any(pane_id)?.terminal.visible_row_cells(row);
+        let col = crate::bidi::RowMap::for_cells(&cells).logical_col(visual_col);
         Some((col, row, right))
     }
 
@@ -3608,7 +3651,7 @@ impl RubbyApp {
             }
             if link_response.hovered() {
                 let _ = link_response
-                    .on_hover_text("Link this split to Claude or Cursor and share context");
+                    .on_hover_text("Link this split to Claude, Cursor, or Grok and share context");
             }
         }
     }
@@ -3624,7 +3667,7 @@ impl RubbyApp {
         let Some((source, target)) = claude_link::resolve_link_panes(divider, focused_id, panes)
         else {
             self.set_notice(
-                "No Claude or Cursor pane found. Start claude or cursor-agent in a split pane."
+                "No Claude, Cursor, or Grok pane found. Start claude, agent, cursor-agent, or grok in a split pane."
                     .into(),
             );
             return;
@@ -3952,7 +3995,7 @@ impl RubbyApp {
                         .and_then(|term| term.pane(*pane_id))
                 {
                     let offset = pane.terminal.display_offset();
-                    let row_maps = crate::bidi::maps_for_snapshot(&pane.terminal.snapshot());
+                    let row_maps = pane.terminal.visible_row_maps();
                     search_ui::paint_link_underline(
                         ui,
                         *rect,

@@ -2,6 +2,7 @@
 
 mod cwd;
 mod layout_store;
+mod proc;
 mod pty;
 mod session;
 mod status;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use rubby_protocol::conn::FramedConn;
 use rubby_protocol::ipc::{LocalListener, LocalStream};
-use rubby_protocol::paths::{ensure_runtime_dir, generate_token, write_token};
+use rubby_protocol::paths::{ensure_runtime_dir, generate_token, instance_mutex_name, write_token};
 use rubby_protocol::{Envelope, Message, PROTOCOL_VERSION};
 
 use crate::session::SessionHost;
@@ -32,9 +33,13 @@ pub fn start() {
 }
 
 fn run() -> Result<(), String> {
+    if !claim_instance() {
+        return Ok(());
+    }
     ensure_runtime_dir()?;
     let token = generate_token();
     write_token(&token)?;
+    let listener = LocalListener::bind().map_err(|err| format!("failed to bind IPC: {err}"))?;
 
     let mut host = SessionHost::new();
     host.restore_from_layout();
@@ -50,7 +55,6 @@ fn run() -> Result<(), String> {
         .spawn(move || poll_loop(poll_shared))
         .map_err(|err| format!("failed to start poll thread: {err}"))?;
 
-    let listener = LocalListener::bind().map_err(|err| format!("failed to bind IPC: {err}"))?;
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -70,6 +74,43 @@ fn run() -> Result<(), String> {
             }
         }
     }
+}
+
+fn claim_instance() -> bool {
+    #[cfg(windows)]
+    {
+        claim_windows_instance()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = instance_mutex_name();
+        true
+    }
+}
+
+#[cfg(windows)]
+fn claim_windows_instance() -> bool {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    static HELD: OnceLock<isize> = OnceLock::new();
+    let name = instance_mutex_name();
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return false;
+    }
+    let _ = HELD.set(handle as isize);
+    let _ = handle as HANDLE;
+    true
 }
 
 fn poll_loop(shared: Arc<Mutex<Shared>>) {
@@ -100,7 +141,7 @@ fn poll_loop(shared: Arc<Mutex<Shared>>) {
 }
 
 fn serve_client(stream: LocalStream, shared: Arc<Mutex<Shared>>) -> Result<(), String> {
-    let conn = Arc::new(FramedConn::new(stream));
+    let conn = Arc::new(FramedConn::new(stream).map_err(|err| err.to_string())?);
     let hello = conn.read_envelope().map_err(|err| err.to_string())?;
     match hello.body {
         Message::Hello {
@@ -134,10 +175,11 @@ fn serve_client(stream: LocalStream, shared: Arc<Mutex<Shared>>) -> Result<(), S
     .map_err(|err| err.to_string())?;
 
     let (event_tx, event_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
     let writer = Arc::clone(&conn);
     thread::Builder::new()
         .name("rubbyd-writer".into())
-        .spawn(move || write_events(writer, event_rx))
+        .spawn(move || write_outbound(writer, reply_rx, event_rx))
         .map_err(|err| format!("writer thread: {err}"))?;
 
     let mut attached_here = false;
@@ -153,8 +195,10 @@ fn serve_client(stream: LocalStream, shared: Arc<Mutex<Shared>>) -> Result<(), S
             &event_tx,
             &mut attached_here,
         );
-        if let Some(reply) = reply {
-            conn.write_envelope(&reply).map_err(|err| err.to_string())?;
+        if let Some(reply) = reply
+            && reply_tx.send(reply).is_err()
+        {
+            break;
         }
     }
 
@@ -164,10 +208,52 @@ fn serve_client(stream: LocalStream, shared: Arc<Mutex<Shared>>) -> Result<(), S
     Ok(())
 }
 
-fn write_events(conn: Arc<FramedConn>, events: Receiver<Envelope>) {
-    while let Ok(envelope) = events.recv() {
-        if conn.write_envelope(&envelope).is_err() {
-            break;
+fn write_outbound(
+    conn: Arc<FramedConn>,
+    replies: Receiver<Envelope>,
+    events: Receiver<Envelope>,
+) {
+    loop {
+        let mut wrote_reply = false;
+        loop {
+            match replies.try_recv() {
+                Ok(envelope) => {
+                    if conn.write_envelope(&envelope).is_err() {
+                        return;
+                    }
+                    wrote_reply = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    while let Ok(envelope) = events.try_recv() {
+                        if conn.write_envelope(&envelope).is_err() {
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        match events.try_recv() {
+            Ok(envelope) => {
+                if conn.write_envelope(&envelope).is_err() {
+                    return;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if !wrote_reply {
+                    match replies.recv_timeout(Duration::from_millis(4)) {
+                        Ok(envelope) => {
+                            if conn.write_envelope(&envelope).is_err() {
+                                return;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return,
         }
     }
 }

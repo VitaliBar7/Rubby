@@ -130,6 +130,10 @@ impl PtySession {
     pub fn child_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
 }
 
 impl Drop for PtySession {

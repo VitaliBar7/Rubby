@@ -274,6 +274,7 @@ pub struct Pane {
     pub last_grid: (u16, u16),
     pub status: PaneActivity,
     pub last_seq: u64,
+    pub foreground: Option<String>,
 }
 
 impl Pane {
@@ -306,6 +307,7 @@ impl Pane {
             last_grid: (cols, rows),
             status: PaneActivity::Running,
             last_seq: 0,
+            foreground: None,
         }
     }
 

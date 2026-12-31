@@ -42,6 +42,14 @@ impl LocalStream {
         })
     }
 
+    pub fn endpoint_ready() -> bool {
+        Self::endpoint_ready_at(&endpoint_name())
+    }
+
+    pub fn endpoint_ready_at(name: &str) -> bool {
+        StreamInner::endpoint_ready(name)
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             inner: self.inner.try_clone()?,
@@ -108,6 +116,10 @@ mod unix_imp {
     }
 
     impl StreamInner {
+        pub fn endpoint_ready(path: &str) -> bool {
+            Path::new(path).exists()
+        }
+
         pub fn connect(path: &str) -> io::Result<Self> {
             let stream = UnixStream::connect(path)?;
             stream.set_nonblocking(true)?;
@@ -161,10 +173,11 @@ mod windows_imp {
     use std::sync::Arc;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
@@ -180,6 +193,22 @@ mod windows_imp {
 
     pub struct ListenerInner {
         name: Vec<u16>,
+        pending: std::sync::Mutex<isize>,
+    }
+
+    unsafe impl Send for ListenerInner {}
+    unsafe impl Sync for ListenerInner {}
+
+    impl Drop for ListenerInner {
+        fn drop(&mut self) {
+            if let Ok(pending) = self.pending.lock()
+                && *pending != 0
+            {
+                unsafe {
+                    CloseHandle(*pending as HANDLE);
+                }
+            }
+        }
     }
 
     pub struct StreamInner {
@@ -207,11 +236,27 @@ mod windows_imp {
 
     impl ListenerInner {
         pub fn bind(name: &str) -> io::Result<Self> {
-            Ok(Self { name: wide(name) })
+            let wide_name = wide(name);
+            let handle = create_server_pipe(&wide_name)?;
+            Ok(Self {
+                name: wide_name,
+                pending: std::sync::Mutex::new(handle as isize),
+            })
         }
 
         pub fn accept(&self) -> io::Result<StreamInner> {
-            let handle = create_server_pipe(&self.name)?;
+            let handle = {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .map_err(|_| io::Error::other("pipe listener lock poisoned"))?;
+                let current = *pending as HANDLE;
+                *pending = 0;
+                current
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::other("named pipe listener is closed"));
+            }
             let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
             if connected == 0 {
                 let err = unsafe { GetLastError() };
@@ -219,8 +264,18 @@ mod windows_imp {
                     unsafe {
                         CloseHandle(handle);
                     }
+                    if let Ok(next) = create_server_pipe(&self.name)
+                        && let Ok(mut pending) = self.pending.lock()
+                    {
+                        *pending = next as isize;
+                    }
                     return Err(last_error("ConnectNamedPipe"));
                 }
+            }
+            if let Ok(next) = create_server_pipe(&self.name)
+                && let Ok(mut pending) = self.pending.lock()
+            {
+                *pending = next as isize;
             }
             Ok(StreamInner {
                 handle: Arc::new(PipeHandle {
@@ -232,6 +287,18 @@ mod windows_imp {
     }
 
     impl StreamInner {
+        pub fn endpoint_ready(name: &str) -> bool {
+            let wide_name = wide(name);
+            let ready = unsafe { WaitNamedPipeW(wide_name.as_ptr(), 1) };
+            if ready != 0 {
+                return true;
+            }
+            matches!(
+                unsafe { GetLastError() },
+                ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT
+            )
+        }
+
         pub fn connect(name: &str) -> io::Result<Self> {
             let wide_name = wide(name);
             for attempt in 0..8 {
@@ -270,8 +337,26 @@ mod windows_imp {
         }
 
         pub fn try_clone(&self) -> io::Result<Self> {
+            let mut duplicated: HANDLE = INVALID_HANDLE_VALUE;
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.handle.handle,
+                    GetCurrentProcess(),
+                    &mut duplicated,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("DuplicateHandle"));
+            }
             Ok(Self {
-                handle: Arc::clone(&self.handle),
+                handle: Arc::new(PipeHandle {
+                    handle: duplicated,
+                    server: false,
+                }),
             })
         }
 

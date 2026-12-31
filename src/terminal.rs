@@ -293,7 +293,35 @@ impl Terminal {
     pub fn link_at(&self, col: usize, row: usize) -> Option<LinkHit> {
         let offset = self.display_offset() as i32;
         let line = row as i32 - offset;
-        crate::links::link_at_grid(&self.logical_lines(), line, col)
+        crate::links::link_at_grid(&self.visible_logical_lines(), line, col)
+    }
+
+    fn visible_logical_lines(&self) -> Vec<LogicalLine> {
+        let offset = self.display_offset() as i32;
+        let rows = self.size.rows as i32;
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let grid_top = grid.topmost_line().0;
+        let grid_bottom = grid.bottommost_line().0;
+        let mut top = (-offset).clamp(grid_top, grid_bottom);
+        let mut bottom = (top + rows - 1).clamp(grid_top, grid_bottom);
+        while top > grid_top {
+            let prev = &grid[Line(top - 1)];
+            if cols > 0 && prev[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                top -= 1;
+            } else {
+                break;
+            }
+        }
+        while bottom < grid_bottom {
+            let row = &grid[Line(bottom)];
+            if cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                bottom += 1;
+            } else {
+                break;
+            }
+        }
+        join_wrapped_lines(&extract_visual_lines_between(&self.term, top, bottom))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -376,6 +404,31 @@ impl Terminal {
             TerminalKey::Char(ch) => encode_char(ch, mods)?,
         };
         Some(encoded)
+    }
+
+    pub fn visible_row_maps(&self) -> Vec<crate::bidi::RowMap> {
+        (0..self.size.rows)
+            .map(|row| crate::bidi::RowMap::for_cells(&self.visible_row_cells(row)))
+            .collect()
+    }
+
+    /// Snapshot of visible cells for the renderer. Cheap enough for Phase 1.
+    pub fn visible_row_cells(&self, row: usize) -> Vec<CellSnapshot> {
+        let cols = self.size.cols;
+        let mut cells = vec![CellSnapshot::blank(); cols];
+        if row >= self.size.rows {
+            return cells;
+        }
+        let content = self.term.renderable_content();
+        for indexed in content.display_iter {
+            let Some(point) = point_to_viewport(content.display_offset, indexed.point) else {
+                continue;
+            };
+            if point.line == row && point.column.0 < cols {
+                cells[point.column.0] = CellSnapshot::from_cell(indexed.cell);
+            }
+        }
+        cells
     }
 
     /// Snapshot of visible cells for the renderer. Cheap enough for Phase 1.
@@ -918,9 +971,12 @@ pub struct LinkHit {
 
 fn extract_visual_lines(term: &Term<EventProxy>) -> Vec<GridTextLine> {
     let grid = term.grid();
+    extract_visual_lines_between(term, grid.topmost_line().0, grid.bottommost_line().0)
+}
+
+fn extract_visual_lines_between(term: &Term<EventProxy>, top: i32, bottom: i32) -> Vec<GridTextLine> {
+    let grid = term.grid();
     let cols = grid.columns();
-    let top = grid.topmost_line().0;
-    let bottom = grid.bottommost_line().0;
     let mut lines = Vec::with_capacity((bottom - top + 1).max(0) as usize);
     for line in top..=bottom {
         let row = &grid[Line(line)];

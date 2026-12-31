@@ -648,6 +648,7 @@ pub fn detect_agent(pane: &Pane) -> Option<String> {
         pane.command.as_str(),
         pane.title.as_str(),
         pane.badge.as_str(),
+        pane.foreground.as_deref().unwrap_or(""),
     ];
     for value in haystacks {
         if let Some(name) = agent_name(value) {
@@ -657,6 +658,25 @@ pub fn detect_agent(pane: &Pane) -> Option<String> {
     for arg in &pane.args {
         if let Some(name) = agent_name(arg) {
             return Some(name);
+        }
+    }
+    let command = pane.command.to_ascii_lowercase();
+    if command_token(&command, "agent") {
+        return Some("cursor".into());
+    }
+    if command_token(&command, "grok") || command_token(&command, "gork") {
+        return Some("grok".into());
+    }
+    if let Some(foreground) = pane.foreground.as_deref() {
+        let foreground = foreground.to_ascii_lowercase();
+        if command_token(&foreground, "agent") || command_token(&foreground, "cursor-agent") {
+            return Some("cursor".into());
+        }
+        if command_token(&foreground, "grok") || command_token(&foreground, "gork") {
+            return Some("grok".into());
+        }
+        if command_token(&foreground, "claude") {
+            return Some("claude".into());
         }
     }
     None
@@ -672,6 +692,9 @@ fn agent_name(value: &str) -> Option<String> {
         ("gemini", "gemini"),
         ("cursor-agent", "cursor"),
         ("cursor agent", "cursor"),
+        ("grok-build", "grok"),
+        ("grok build", "grok"),
+        ("grok.exe", "grok"),
         ("copilot", "copilot"),
     ];
     AGENTS.iter().find_map(|(needle, label)| {
@@ -681,6 +704,15 @@ fn agent_name(value: &str) -> Option<String> {
             None
         }
     })
+}
+
+fn command_token(hay: &str, token: &str) -> bool {
+    hay.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+        .any(|part| {
+            let stem = part.strip_suffix(".exe").unwrap_or(part);
+            let stem = stem.strip_suffix(".cmd").unwrap_or(stem);
+            stem == token
+        })
 }
 
 fn session_title(pane: &Pane, agent: Option<&str>) -> String {
@@ -843,5 +875,7 @@ mod tests {
         assert_eq!(agent_name("Cursor Agent").as_deref(), Some("cursor"));
         assert_eq!(agent_name("claude").as_deref(), Some("claude"));
         assert_eq!(agent_name("cmd.exe"), None);
+        assert_eq!(agent_name("Grok Build").as_deref(), Some("grok"));
+        assert_eq!(agent_name("grok.exe").as_deref(), Some("grok"));
     }
 }

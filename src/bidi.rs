@@ -104,20 +104,6 @@ pub fn maps_for_snapshot(snapshot: &TerminalSnapshot) -> Vec<RowMap> {
         .collect()
 }
 
-pub fn logical_col_for_snapshot(
-    snapshot: &TerminalSnapshot,
-    row: usize,
-    visual_col: usize,
-) -> usize {
-    let start = row.saturating_mul(snapshot.cols);
-    let end = start + snapshot.cols;
-    snapshot
-        .cells
-        .get(start..end)
-        .map(|cells| RowMap::for_cells(cells).logical_col(visual_col))
-        .unwrap_or(visual_col)
-}
-
 pub fn row_has_rtl(cells: &[CellSnapshot]) -> bool {
     cells
         .iter()

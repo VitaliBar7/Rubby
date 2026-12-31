@@ -48,6 +48,8 @@ pub struct PaneInfo {
     pub cols: u16,
     pub rows: u16,
     pub seq: u64,
+    #[serde(default)]
+    pub foreground: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

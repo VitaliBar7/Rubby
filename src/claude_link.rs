@@ -16,6 +16,7 @@ pub struct PaneMeta {
     pub badge: String,
     pub title: String,
     pub args: Vec<String>,
+    pub foreground: Option<String>,
 }
 
 impl PaneMeta {
@@ -26,6 +27,7 @@ impl PaneMeta {
             badge: pane.badge.clone(),
             title: pane.title.clone(),
             args: pane.args.clone(),
+            foreground: pane.foreground.clone(),
         }
     }
 }
@@ -74,13 +76,53 @@ pub fn is_share_target(pane: &PaneMeta) -> bool {
 
 pub fn share_target_name(pane: &PaneMeta) -> Option<&'static str> {
     let hay = pane_haystack(pane);
-    if hay.contains("cursor-agent") || hay.contains("cursor agent") {
+    let command = command_haystack(pane);
+    if is_cursor_cli(&hay, &command) {
         Some("Cursor")
     } else if hay.contains("claude") {
         Some("Claude")
+    } else if is_grok_cli(&hay, &command) {
+        Some("Grok")
     } else {
         None
     }
+}
+
+fn command_haystack(pane: &PaneMeta) -> String {
+    let mut hay = pane.command.clone();
+    for arg in &pane.args {
+        hay.push(' ');
+        hay.push_str(arg);
+    }
+    if let Some(foreground) = &pane.foreground {
+        hay.push(' ');
+        hay.push_str(foreground);
+    }
+    hay.to_ascii_lowercase()
+}
+
+fn is_cursor_cli(hay: &str, command: &str) -> bool {
+    hay.contains("cursor-agent")
+        || hay.contains("cursor agent")
+        || command_token(command, "agent")
+        || command_token(command, "cursor-agent")
+}
+
+fn is_grok_cli(hay: &str, command: &str) -> bool {
+    hay.contains("grok-build")
+        || hay.contains("grok build")
+        || command_token(command, "grok")
+        || command_token(hay, "grok")
+        || command_token(hay, "gork")
+}
+
+fn command_token(hay: &str, token: &str) -> bool {
+    hay.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+        .any(|part| {
+            let stem = part.strip_suffix(".exe").unwrap_or(part);
+            let stem = stem.strip_suffix(".cmd").unwrap_or(stem);
+            stem == token
+        })
 }
 
 pub fn share_target_label(pane: &PaneMeta) -> String {
@@ -97,6 +139,10 @@ fn pane_haystack(pane: &PaneMeta) -> String {
     for arg in &pane.args {
         hay.push(' ');
         hay.push_str(arg);
+    }
+    if let Some(foreground) = &pane.foreground {
+        hay.push(' ');
+        hay.push_str(foreground);
     }
     hay.to_ascii_lowercase()
 }
@@ -340,6 +386,15 @@ mod tests {
             Some("Cursor")
         );
         assert!(!is_share_target(&pane(4, "cursor", "Cursor")));
+        assert!(is_share_target(&pane(5, "agent.exe", "shell")));
+        assert!(is_share_target(&pane(6, "powershell.exe", "Cursor Agent")));
+        assert_eq!(share_target_name(&pane(7, "grok", "shell")), Some("Grok"));
+        assert!(!is_share_target(&pane(8, "powershell.exe", "PowerShell")));
+        let mut nested = pane(9, "powershell.exe", "PowerShell");
+        nested.foreground = Some("grok.exe node.exe".into());
+        assert_eq!(share_target_name(&nested), Some("Grok"));
+        nested.foreground = Some("agent.exe".into());
+        assert_eq!(share_target_name(&nested), Some("Cursor"));
     }
 
     #[test]

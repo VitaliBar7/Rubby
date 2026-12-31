@@ -31,7 +31,7 @@
 - **Search and links.** `Ctrl+F` searches scrollback. `Ctrl+click` opens URLs and `file:line` references.
 - **Command palette.** `Ctrl+Shift+P` jumps to tabs, layouts, themes, and pane actions.
 - **Themes.** Dark, Catppuccin Mocha, Tokyo Night, Dracula, One Dark, and Light, with ANSI, 256-color, and TrueColor.
-- **Claude context link.** Click the **C** control on a split divider to share selection or recent output with a Claude pane.
+- **Claude context link.** Click the swap control on a split divider to share selection or recent output with a Claude, Cursor, or Grok pane.
 - **Status bar.** Transient messages stay on a slim bar at the bottom of the window.
 
 ## Screenshots
