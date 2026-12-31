@@ -250,6 +250,52 @@ impl Terminal {
         self.term.scroll_display(scroll);
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    pub fn reveal_line(&mut self, line: i32) {
+        let history = self.term.history_size() as i32;
+        let rows = self.size.rows as i32;
+        let offset = self.display_offset() as i32;
+        let view_top = -offset;
+        let view_bottom = view_top + rows - 1;
+        if line >= view_top && line <= view_bottom {
+            return;
+        }
+        let target = (-line + rows / 3).clamp(0, history);
+        let delta = target - offset;
+        if delta != 0 {
+            self.scroll(Scroll::Delta(delta));
+        }
+    }
+
+    pub fn visual_lines(&self) -> Vec<GridTextLine> {
+        extract_visual_lines(&self.term)
+    }
+
+    pub fn logical_lines(&self) -> Vec<LogicalLine> {
+        join_wrapped_lines(&self.visual_lines())
+    }
+
+    pub fn find_matches(&self, query: &str) -> Vec<SearchMatch> {
+        find_text_matches(&self.logical_lines(), query)
+    }
+
+    pub fn scrollback_text(&self) -> String {
+        lines_to_text(&self.visual_lines(), None)
+    }
+
+    pub fn tail_text(&self, count: usize) -> String {
+        lines_to_text(&self.visual_lines(), Some(count.max(1)))
+    }
+
+    pub fn link_at(&self, col: usize, row: usize) -> Option<LinkHit> {
+        let offset = self.display_offset() as i32;
+        let line = row as i32 - offset;
+        crate::links::link_at_grid(&self.logical_lines(), line, col)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.term
             .selection_to_string()
@@ -447,26 +493,214 @@ pub struct TerminalSnapshot {
     pub palette: Palette,
 }
 
+/// Terminal palette: default foreground/background, cursor, selection, and ANSI 0-15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorTheme {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub cursor_text: Rgb,
+    pub selection_background: Rgb,
+    pub selection_foreground: Rgb,
+    pub ansi: [Rgb; 16],
+}
+
+impl ColorTheme {
+    pub fn from_preset(theme: ThemePreset) -> Self {
+        match theme {
+            ThemePreset::Dark => Self {
+                foreground: rgb(0xd6, 0xd8, 0xde),
+                background: rgb(0x10, 0x12, 0x16),
+                cursor: rgb(0x7e, 0xe0, 0xc6),
+                cursor_text: rgb(0x10, 0x12, 0x16),
+                selection_background: rgb(0x1f, 0x7a, 0x63),
+                selection_foreground: rgb(0xf4, 0xf7, 0xf6),
+                ansi: [
+                    rgb(0x1a, 0x1c, 0x22),
+                    rgb(0xf4, 0x71, 0x71),
+                    rgb(0x4a, 0xde, 0x80),
+                    rgb(0xfa, 0xcc, 0x15),
+                    rgb(0x60, 0xa5, 0xfa),
+                    rgb(0xc0, 0x84, 0xfc),
+                    rgb(0x22, 0xd3, 0xee),
+                    rgb(0xd6, 0xd8, 0xde),
+                    rgb(0x6b, 0x72, 0x80),
+                    rgb(0xfb, 0x71, 0x85),
+                    rgb(0x86, 0xef, 0xac),
+                    rgb(0xfd, 0xe0, 0x47),
+                    rgb(0x93, 0xc5, 0xfd),
+                    rgb(0xd8, 0xb4, 0xfe),
+                    rgb(0x67, 0xe8, 0xf9),
+                    rgb(0xfa, 0xfa, 0xfa),
+                ],
+            },
+            ThemePreset::CatppuccinMocha => Self {
+                foreground: rgb(0xcd, 0xd6, 0xf4),
+                background: rgb(0x1e, 0x1e, 0x2e),
+                cursor: rgb(0xf5, 0xe0, 0xdc),
+                cursor_text: rgb(0x1e, 0x1e, 0x2e),
+                selection_background: rgb(0x58, 0x5b, 0x70),
+                selection_foreground: rgb(0xcd, 0xd6, 0xf4),
+                ansi: [
+                    rgb(0x45, 0x47, 0x5a),
+                    rgb(0xf3, 0x8b, 0xa8),
+                    rgb(0xa6, 0xe3, 0xa1),
+                    rgb(0xf9, 0xe2, 0xaf),
+                    rgb(0x89, 0xb4, 0xfa),
+                    rgb(0xf5, 0xc2, 0xe7),
+                    rgb(0x94, 0xe2, 0xd5),
+                    rgb(0xba, 0xc2, 0xde),
+                    rgb(0x58, 0x5b, 0x70),
+                    rgb(0xf3, 0x8b, 0xa8),
+                    rgb(0xa6, 0xe3, 0xa1),
+                    rgb(0xf9, 0xe2, 0xaf),
+                    rgb(0x89, 0xb4, 0xfa),
+                    rgb(0xf5, 0xc2, 0xe7),
+                    rgb(0x94, 0xe2, 0xd5),
+                    rgb(0xa6, 0xad, 0xc8),
+                ],
+            },
+            ThemePreset::TokyoNight => Self {
+                foreground: rgb(0xc0, 0xca, 0xf5),
+                background: rgb(0x1a, 0x1b, 0x26),
+                cursor: rgb(0xc0, 0xca, 0xf5),
+                cursor_text: rgb(0x1a, 0x1b, 0x26),
+                selection_background: rgb(0x33, 0x46, 0x7c),
+                selection_foreground: rgb(0xc0, 0xca, 0xf5),
+                ansi: [
+                    rgb(0x15, 0x16, 0x1e),
+                    rgb(0xf7, 0x76, 0x8e),
+                    rgb(0x9e, 0xce, 0x6a),
+                    rgb(0xe0, 0xaf, 0x68),
+                    rgb(0x7a, 0xa2, 0xf7),
+                    rgb(0xbb, 0x9a, 0xf7),
+                    rgb(0x7d, 0xcf, 0xff),
+                    rgb(0xa9, 0xb1, 0xd6),
+                    rgb(0x41, 0x48, 0x68),
+                    rgb(0xf7, 0x76, 0x8e),
+                    rgb(0x9e, 0xce, 0x6a),
+                    rgb(0xe0, 0xaf, 0x68),
+                    rgb(0x7a, 0xa2, 0xf7),
+                    rgb(0xbb, 0x9a, 0xf7),
+                    rgb(0x7d, 0xcf, 0xff),
+                    rgb(0xc0, 0xca, 0xf5),
+                ],
+            },
+            ThemePreset::Dracula => Self {
+                foreground: rgb(0xf8, 0xf8, 0xf2),
+                background: rgb(0x28, 0x2a, 0x36),
+                cursor: rgb(0xf8, 0xf8, 0xf2),
+                cursor_text: rgb(0x28, 0x2a, 0x36),
+                selection_background: rgb(0x44, 0x47, 0x5a),
+                selection_foreground: rgb(0xf8, 0xf8, 0xf2),
+                ansi: [
+                    rgb(0x21, 0x22, 0x2c),
+                    rgb(0xff, 0x55, 0x55),
+                    rgb(0x50, 0xfa, 0x7b),
+                    rgb(0xf1, 0xfa, 0x8c),
+                    rgb(0xbd, 0x93, 0xf9),
+                    rgb(0xff, 0x79, 0xc6),
+                    rgb(0x8b, 0xe9, 0xfd),
+                    rgb(0xf8, 0xf8, 0xf2),
+                    rgb(0x62, 0x72, 0xa4),
+                    rgb(0xff, 0x6e, 0x6e),
+                    rgb(0x69, 0xff, 0x94),
+                    rgb(0xff, 0xff, 0xa5),
+                    rgb(0xd6, 0xac, 0xff),
+                    rgb(0xff, 0x92, 0xdf),
+                    rgb(0xa4, 0xff, 0xff),
+                    rgb(0xff, 0xff, 0xff),
+                ],
+            },
+            ThemePreset::OneDark => Self {
+                foreground: rgb(0xab, 0xb2, 0xbf),
+                background: rgb(0x28, 0x2c, 0x34),
+                cursor: rgb(0x52, 0x8b, 0xff),
+                cursor_text: rgb(0x28, 0x2c, 0x34),
+                selection_background: rgb(0x3e, 0x44, 0x51),
+                selection_foreground: rgb(0xab, 0xb2, 0xbf),
+                ansi: [
+                    rgb(0x28, 0x2c, 0x34),
+                    rgb(0xe0, 0x6c, 0x75),
+                    rgb(0x98, 0xc3, 0x79),
+                    rgb(0xe5, 0xc0, 0x7b),
+                    rgb(0x61, 0xaf, 0xef),
+                    rgb(0xc6, 0x78, 0xdd),
+                    rgb(0x56, 0xb6, 0xc2),
+                    rgb(0xab, 0xb2, 0xbf),
+                    rgb(0x5c, 0x63, 0x70),
+                    rgb(0xe0, 0x6c, 0x75),
+                    rgb(0x98, 0xc3, 0x79),
+                    rgb(0xe5, 0xc0, 0x7b),
+                    rgb(0x61, 0xaf, 0xef),
+                    rgb(0xc6, 0x78, 0xdd),
+                    rgb(0x56, 0xb6, 0xc2),
+                    rgb(0xff, 0xff, 0xff),
+                ],
+            },
+            ThemePreset::Light => Self {
+                foreground: rgb(0x38, 0x3a, 0x42),
+                background: rgb(0xfa, 0xfa, 0xfa),
+                cursor: rgb(0x38, 0x3a, 0x42),
+                cursor_text: rgb(0xfa, 0xfa, 0xfa),
+                selection_background: rgb(0xbf, 0xd7, 0xff),
+                selection_foreground: rgb(0x38, 0x3a, 0x42),
+                ansi: [
+                    rgb(0x38, 0x3a, 0x42),
+                    rgb(0xe4, 0x56, 0x49),
+                    rgb(0x50, 0xa1, 0x4f),
+                    rgb(0xc1, 0x84, 0x01),
+                    rgb(0x01, 0x84, 0xbc),
+                    rgb(0xa6, 0x26, 0xa4),
+                    rgb(0x09, 0x97, 0xb3),
+                    rgb(0xfa, 0xfa, 0xfa),
+                    rgb(0x4f, 0x52, 0x5e),
+                    rgb(0xe4, 0x56, 0x49),
+                    rgb(0x50, 0xa1, 0x4f),
+                    rgb(0xc1, 0x84, 0x01),
+                    rgb(0x40, 0x78, 0xf2),
+                    rgb(0xa6, 0x26, 0xa4),
+                    rgb(0x09, 0x97, 0xb3),
+                    rgb(0xff, 0xff, 0xff),
+                ],
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Palette {
     pub colors: [Rgb; 269],
+    pub selection_background: Rgb,
+    pub selection_foreground: Rgb,
+    pub cursor_text: Rgb,
 }
 
 impl Palette {
     pub fn for_theme(theme: ThemePreset) -> Self {
-        let ansi = theme_ansi(theme);
-        let (fg, bg, cursor) = theme_chrome(theme);
+        Self::from_color_theme(ColorTheme::from_preset(theme))
+    }
+
+    pub fn from_color_theme(theme: ColorTheme) -> Self {
         let mut colors = [Rgb { r: 0, g: 0, b: 0 }; 269];
         for (i, slot) in colors.iter_mut().enumerate() {
-            *slot = theme_rgb(i, &ansi, fg, bg, cursor);
+            *slot = theme_rgb(i, &theme);
         }
-        Self { colors }
+        Self {
+            colors,
+            selection_background: theme.selection_background,
+            selection_foreground: theme.selection_foreground,
+            cursor_text: theme.cursor_text,
+        }
     }
 
     pub fn resolve(&self, color: Color, bold: bool, dim: bool) -> Rgb {
         let mut rgb = match color {
             Color::Spec(rgb) => rgb,
-            Color::Indexed(index) => self.colors[index as usize],
+            Color::Indexed(index) => {
+                let index = if bold && index < 8 { index + 8 } else { index };
+                self.colors[index as usize]
+            }
             Color::Named(named) => {
                 let named = if bold {
                     named.to_bright()
@@ -603,111 +837,9 @@ fn alacritty_cursor(style: ConfigCursorStyle) -> CursorStyle {
     }
 }
 
-fn theme_chrome(theme: ThemePreset) -> (Rgb, Rgb, Rgb) {
-    match theme {
-        ThemePreset::Dark => (
-            rgb(0xd4, 0xd4, 0xd8),
-            rgb(0x12, 0x12, 0x14),
-            rgb(0xd4, 0xd4, 0xd8),
-        ),
-        ThemePreset::Dracula => (
-            rgb(0xf8, 0xf8, 0xf2),
-            rgb(0x28, 0x2a, 0x36),
-            rgb(0xf8, 0xf8, 0xf2),
-        ),
-        ThemePreset::OneDark => (
-            rgb(0xab, 0xb2, 0xbf),
-            rgb(0x28, 0x2c, 0x34),
-            rgb(0x52, 0x8b, 0xff),
-        ),
-        ThemePreset::Light => (
-            rgb(0x38, 0x3a, 0x42),
-            rgb(0xfa, 0xfa, 0xfa),
-            rgb(0x38, 0x3a, 0x42),
-        ),
-    }
-}
-
-fn theme_ansi(theme: ThemePreset) -> [Rgb; 16] {
-    match theme {
-        ThemePreset::Dark => [
-            rgb(0x1e, 0x1e, 0x1e),
-            rgb(0xf4, 0x71, 0x71),
-            rgb(0x4a, 0xde, 0x80),
-            rgb(0xfa, 0xcc, 0x15),
-            rgb(0x60, 0xa5, 0xfa),
-            rgb(0xc0, 0x84, 0xfc),
-            rgb(0x22, 0xd3, 0xee),
-            rgb(0xd4, 0xd4, 0xd8),
-            rgb(0x71, 0x71, 0x7a),
-            rgb(0xfb, 0x71, 0x85),
-            rgb(0x86, 0xef, 0xac),
-            rgb(0xfd, 0xe0, 0x47),
-            rgb(0x93, 0xc5, 0xfd),
-            rgb(0xd8, 0xb4, 0xfe),
-            rgb(0x67, 0xe8, 0xf9),
-            rgb(0xfa, 0xfa, 0xfa),
-        ],
-        ThemePreset::Dracula => [
-            rgb(0x21, 0x22, 0x2c),
-            rgb(0xff, 0x55, 0x55),
-            rgb(0x50, 0xfa, 0x7b),
-            rgb(0xf1, 0xfa, 0x8c),
-            rgb(0xbd, 0x93, 0xf9),
-            rgb(0xff, 0x79, 0xc6),
-            rgb(0x8b, 0xe9, 0xfd),
-            rgb(0xf8, 0xf8, 0xf2),
-            rgb(0x62, 0x72, 0xa4),
-            rgb(0xff, 0x6e, 0x6e),
-            rgb(0x69, 0xff, 0x94),
-            rgb(0xff, 0xff, 0xa5),
-            rgb(0xd6, 0xac, 0xff),
-            rgb(0xff, 0x92, 0xdf),
-            rgb(0xa4, 0xff, 0xff),
-            rgb(0xff, 0xff, 0xff),
-        ],
-        ThemePreset::OneDark => [
-            rgb(0x28, 0x2c, 0x34),
-            rgb(0xe0, 0x6c, 0x75),
-            rgb(0x98, 0xc3, 0x79),
-            rgb(0xe5, 0xc0, 0x7b),
-            rgb(0x61, 0xaf, 0xef),
-            rgb(0xc6, 0x78, 0xdd),
-            rgb(0x56, 0xb6, 0xc2),
-            rgb(0xab, 0xb2, 0xbf),
-            rgb(0x5c, 0x63, 0x70),
-            rgb(0xe0, 0x6c, 0x75),
-            rgb(0x98, 0xc3, 0x79),
-            rgb(0xe5, 0xc0, 0x7b),
-            rgb(0x61, 0xaf, 0xef),
-            rgb(0xc6, 0x78, 0xdd),
-            rgb(0x56, 0xb6, 0xc2),
-            rgb(0xff, 0xff, 0xff),
-        ],
-        ThemePreset::Light => [
-            rgb(0x38, 0x3a, 0x42),
-            rgb(0xe4, 0x56, 0x49),
-            rgb(0x50, 0xa1, 0x4f),
-            rgb(0xc1, 0x84, 0x01),
-            rgb(0x01, 0x84, 0xbc),
-            rgb(0xa6, 0x26, 0xa4),
-            rgb(0x09, 0x97, 0xb3),
-            rgb(0xfa, 0xfa, 0xfa),
-            rgb(0x4f, 0x52, 0x5e),
-            rgb(0xe4, 0x56, 0x49),
-            rgb(0x50, 0xa1, 0x4f),
-            rgb(0xc1, 0x84, 0x01),
-            rgb(0x40, 0x78, 0xf2),
-            rgb(0xa6, 0x26, 0xa4),
-            rgb(0x09, 0x97, 0xb3),
-            rgb(0xff, 0xff, 0xff),
-        ],
-    }
-}
-
-fn theme_rgb(index: usize, ansi: &[Rgb; 16], fg: Rgb, bg: Rgb, cursor: Rgb) -> Rgb {
+fn theme_rgb(index: usize, theme: &ColorTheme) -> Rgb {
     match index {
-        0..=15 => ansi[index],
+        0..=15 => theme.ansi[index],
         16..=231 => {
             let i = index - 16;
             let r = i / 36;
@@ -724,12 +856,12 @@ fn theme_rgb(index: usize, ansi: &[Rgb; 16], fg: Rgb, bg: Rgb, cursor: Rgb) -> R
             let v = (8 + 10 * (index - 232)) as u8;
             Rgb { r: v, g: v, b: v }
         }
-        256 => fg,
-        257 => bg,
-        258 => cursor,
-        259..=266 => dim_rgb(ansi[index - 259]),
-        267 => fg,
-        268 => dim_rgb(fg),
+        256 => theme.foreground,
+        257 => theme.background,
+        258 => theme.cursor,
+        259..=266 => dim_rgb(theme.ansi[index - 259]),
+        267 => theme.foreground,
+        268 => dim_rgb(theme.foreground),
         _ => rgb(0, 0, 0),
     }
 }
@@ -743,5 +875,251 @@ fn dim_rgb(rgb: Rgb) -> Rgb {
         r: ((rgb.r as u16 * 2) / 3) as u8,
         g: ((rgb.g as u16 * 2) / 3) as u8,
         b: ((rgb.b as u16 * 2) / 3) as u8,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GridTextLine {
+    pub line: i32,
+    pub text: String,
+    pub cols: Vec<usize>,
+    pub wrapped: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogicalLine {
+    pub text: String,
+    pub cells: Vec<(i32, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub start_line: i32,
+    pub start_col: usize,
+    pub end_line: i32,
+    pub end_col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetectedLink {
+    Url(String),
+    File {
+        path: String,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkHit {
+    pub link: DetectedLink,
+    pub cells: Vec<(i32, usize)>,
+}
+
+fn extract_visual_lines(term: &Term<EventProxy>) -> Vec<GridTextLine> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let top = grid.topmost_line().0;
+    let bottom = grid.bottommost_line().0;
+    let mut lines = Vec::with_capacity((bottom - top + 1).max(0) as usize);
+    for line in top..=bottom {
+        let row = &grid[Line(line)];
+        let mut text = String::new();
+        let mut colmap = Vec::new();
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::HIDDEN)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            colmap.push(col);
+            if let Some(extra) = cell.zerowidth() {
+                for ch in extra {
+                    text.push(*ch);
+                    colmap.push(col);
+                }
+            }
+        }
+        let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        if !wrapped {
+            while text.ends_with(' ') {
+                text.pop();
+                colmap.pop();
+            }
+        }
+        lines.push(GridTextLine {
+            line,
+            text,
+            cols: colmap,
+            wrapped,
+        });
+    }
+    lines
+}
+
+fn join_wrapped_lines(lines: &[GridTextLine]) -> Vec<LogicalLine> {
+    let mut logical = Vec::new();
+    let mut current = LogicalLine {
+        text: String::new(),
+        cells: Vec::new(),
+    };
+    for line in lines {
+        for (index, ch) in line.text.chars().enumerate() {
+            current.text.push(ch);
+            current.cells.push((line.line, line.cols[index]));
+        }
+        if !line.wrapped {
+            logical.push(current);
+            current = LogicalLine {
+                text: String::new(),
+                cells: Vec::new(),
+            };
+        }
+    }
+    if !current.text.is_empty() || logical.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
+fn find_text_matches(lines: &[LogicalLine], query: &str) -> Vec<SearchMatch> {
+    let needle = fold_chars(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for line in lines {
+        let hay = fold_chars(&line.text);
+        if hay.len() < needle.len() || line.cells.len() != hay.len() {
+            continue;
+        }
+        let mut start = 0;
+        while start + needle.len() <= hay.len() {
+            if hay[start..start + needle.len()] == needle {
+                let (start_line, start_col) = line.cells[start];
+                let (end_line, end_col) = line.cells[start + needle.len() - 1];
+                matches.push(SearchMatch {
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                });
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn fold_chars(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn lines_to_text(lines: &[GridTextLine], tail: Option<usize>) -> String {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].text.is_empty() {
+        end -= 1;
+    }
+    let start = tail.map(|count| end.saturating_sub(count)).unwrap_or(0);
+    let mut out = String::new();
+    for (index, line) in lines[start..end].iter().enumerate() {
+        if index > 0 && !lines[start + index - 1].wrapped {
+            out.push('\n');
+        }
+        out.push_str(&line.text);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_bold_uses_bright_ansi_slot() {
+        let palette = Palette::for_theme(ThemePreset::Dark);
+        let normal = palette.resolve(Color::Named(NamedColor::Red), false, false);
+        let bold = palette.resolve(Color::Named(NamedColor::Red), true, false);
+        assert_eq!(normal, palette.colors[NamedColor::Red as usize]);
+        assert_eq!(bold, palette.colors[NamedColor::BrightRed as usize]);
+        assert_ne!(normal, bold);
+    }
+
+    #[test]
+    fn indexed_bold_promotes_low_colors_and_keeps_truecolor() {
+        let palette = Palette::for_theme(ThemePreset::TokyoNight);
+        assert_eq!(
+            palette.resolve(Color::Indexed(1), true, false),
+            palette.colors[9]
+        );
+        assert_eq!(
+            palette.resolve(Color::Indexed(196), false, false),
+            palette.colors[196]
+        );
+        let spec = Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        };
+        assert_eq!(palette.resolve(Color::Spec(spec), true, false), spec);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_counts_matches() {
+        let mut term = Terminal::new(40, 8, 100, ConfigCursorStyle::Block, ThemePreset::Dark);
+        let _ = term.process(b"Hello KEEPME\r\nsecond keepme line\r\n");
+        let matches = term.find_matches("keepme");
+        assert_eq!(matches.len(), 2);
+        assert!(term.scrollback_text().to_ascii_lowercase().contains("keepme"));
+        assert!(term.tail_text(1).to_ascii_lowercase().contains("keepme"));
+    }
+
+    #[test]
+    fn detects_url_on_visible_row() {
+        let mut term = Terminal::new(40, 8, 100, ConfigCursorStyle::Block, ThemePreset::Dark);
+        let _ = term.process(b"see https://example.com/rubby\r\n");
+        let hit = term.link_at(6, 0);
+        assert!(matches!(
+            hit.map(|item| item.link),
+            Some(DetectedLink::Url(url)) if url == "https://example.com/rubby"
+        ));
+    }
+
+    #[test]
+    fn cube_and_grayscale_indexes_follow_xterm() {
+        let palette = Palette::for_theme(ThemePreset::CatppuccinMocha);
+        assert_eq!(
+            palette.colors[16],
+            Rgb {
+                r: 0,
+                g: 0,
+                b: 0
+            }
+        );
+        assert_eq!(
+            palette.colors[231],
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+        assert_eq!(
+            palette.colors[232],
+            Rgb {
+                r: 8,
+                g: 8,
+                b: 8
+            }
+        );
+        assert_eq!(
+            palette.cursor(),
+            ColorTheme::from_preset(ThemePreset::CatppuccinMocha).cursor
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Read Unicode text from the system clipboard for pane context-menu Paste.
+//! Read Unicode text from the system clipboard for terminal Paste.
 
 pub fn text() -> Option<String> {
     #[cfg(windows)]

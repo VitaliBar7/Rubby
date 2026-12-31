@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use rubby_protocol::PaneActivity;
 
 use crate::icons::{self, Icon};
+use crate::saved_layouts::SavedLayout;
 use crate::tabs::{Pane, Tab, Workspace};
+use rubby_protocol::EnvTag;
 
 pub const SIDEBAR_W: f32 = 228.0;
 const ROW_H: f32 = 36.0;
@@ -31,6 +33,17 @@ pub enum SidebarAction {
     None,
     OpenProject { cwd: String },
     FocusPane { pane_id: u64 },
+    SaveLayout,
+    LoadLayout { id: String },
+    DeleteLayout { id: String },
+    RenameLayout { id: String, name: String },
+}
+
+#[derive(Clone)]
+pub struct LayoutRename {
+    pub id: String,
+    pub draft: String,
+    pub focus: bool,
 }
 
 #[derive(Clone)]
@@ -54,13 +67,23 @@ struct SessionRow {
 
 pub struct SidebarState {
     git_cache: HashMap<String, (Instant, Option<String>)>,
+    pub layout_rename: Option<LayoutRename>,
 }
 
 impl SidebarState {
     pub fn new() -> Self {
         Self {
             git_cache: HashMap::new(),
+            layout_rename: None,
         }
+    }
+
+    pub fn cancel_layout_rename(&mut self) {
+        self.layout_rename = None;
+    }
+
+    pub fn renaming_layout(&self) -> bool {
+        self.layout_rename.is_some()
     }
 
     fn git_branch(&mut self, cwd: &str) -> Option<String> {
@@ -82,6 +105,8 @@ pub fn show(
     state: &mut SidebarState,
     workspace: &Workspace,
     detached: &[&Pane],
+    layouts: &[SavedLayout],
+    active_layout_id: Option<&str>,
     height: f32,
     opacity: f32,
 ) -> SidebarAction {
@@ -105,7 +130,7 @@ pub fn show(
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar-projects")
-                    .max_height((height * 0.48).max(80.0))
+                    .max_height((height * 0.32).max(72.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_min_width(SIDEBAR_W);
@@ -114,6 +139,52 @@ pub fn show(
                                 action = SidebarAction::OpenProject {
                                     cwd: project.cwd.clone(),
                                 };
+                            }
+                        }
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.painter().hline(
+                (rect.left() + 10.0)..=(rect.right() - 10.0),
+                ui.cursor().top(),
+                Stroke::new(1.0, BORDER),
+            );
+            ui.add_space(8.0);
+            paint_section_header(ui, "Layouts", "Save", &mut action);
+            if layouts.is_empty() {
+                paint_empty(ui, "No saved layouts");
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar-layouts")
+                    .max_height((height * 0.24).max(64.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(SIDEBAR_W);
+                        for layout in layouts {
+                            match paint_layout_row(
+                                ui,
+                                layout,
+                                active_layout_id == Some(layout.id.as_str()),
+                                &mut state.layout_rename,
+                            ) {
+                                LayoutRowAction::Load => {
+                                    action = SidebarAction::LoadLayout {
+                                        id: layout.id.clone(),
+                                    };
+                                }
+                                LayoutRowAction::Delete => {
+                                    action = SidebarAction::DeleteLayout {
+                                        id: layout.id.clone(),
+                                    };
+                                }
+                                LayoutRowAction::Rename { name } => {
+                                    action = SidebarAction::RenameLayout {
+                                        id: layout.id.clone(),
+                                        name,
+                                    };
+                                }
+                                LayoutRowAction::None => {}
                             }
                         }
                     });
@@ -245,6 +316,187 @@ fn paint_section_label(ui: &mut egui::Ui, label: &str) {
         FontId::proportional(10.0),
         MUTED,
     );
+}
+
+fn paint_section_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    action_label: &str,
+    action: &mut SidebarAction,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(SIDEBAR_W, SECTION_H), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left() + PAD_X, rect.center().y),
+        Align2::LEFT_CENTER,
+        label.to_ascii_uppercase(),
+        FontId::proportional(10.0),
+        MUTED,
+    );
+    let save_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 28.0, rect.center().y),
+        Vec2::new(40.0, 16.0),
+    );
+    let response = ui.interact(
+        save_rect,
+        ui.scope_id().with("sidebar-save-layout"),
+        Sense::click(),
+    );
+    let color = if response.hovered() { TEXT } else { MUTED };
+    ui.painter().text(
+        save_rect.center(),
+        Align2::CENTER_CENTER,
+        action_label,
+        FontId::proportional(10.0),
+        color,
+    );
+    if response.hovered() {
+        response
+            .clone()
+            .on_hover_text("Save the current workspace as a named layout");
+    }
+    if response.clicked() {
+        *action = SidebarAction::SaveLayout;
+    }
+}
+
+#[derive(Clone)]
+enum LayoutRowAction {
+    None,
+    Load,
+    Delete,
+    Rename { name: String },
+}
+
+fn paint_layout_row(
+    ui: &mut egui::Ui,
+    layout: &SavedLayout,
+    selected: bool,
+    rename: &mut Option<LayoutRename>,
+) -> LayoutRowAction {
+    let renaming = rename.as_ref().is_some_and(|item| item.id == layout.id);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDEBAR_W, ROW_H), Sense::click());
+    paint_row_bg(ui, rect, selected, response.hovered() || renaming);
+    let folder_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 22.0, rect.center().y - 6.0),
+        Vec2::splat(12.0),
+    );
+    icons::paint(ui, folder_rect, Icon::Folder, TEXT);
+    let mut renamed = None;
+    if renaming {
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 32.0, rect.top() + 4.0),
+            Pos2::new(rect.right() - 28.0, rect.top() + 22.0),
+        );
+        if let Some(item) = rename.as_mut() {
+            let edit = ui.put(
+                edit_rect,
+                egui::TextEdit::singleline(&mut item.draft)
+                    .id(egui::Id::unique((
+                        "sidebar-rename-layout",
+                        layout.id.as_str(),
+                    )))
+                    .font(FontId::proportional(12.5))
+                    .desired_width(edit_rect.width())
+                    .text_color(TEXT),
+            );
+            if item.focus {
+                edit.request_focus();
+                item.focus = false;
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                renamed = Some(item.draft.clone());
+            } else if edit.lost_focus()
+                && !ui.input(|i| i.key_pressed(Key::Escape))
+                && !edit.has_focus()
+            {
+                renamed = Some(item.draft.clone());
+            }
+        }
+    } else {
+        ui.painter().text(
+            Pos2::new(rect.left() + 34.0, rect.center().y - 6.0),
+            Align2::LEFT_CENTER,
+            truncate(&layout.name, 18),
+            FontId::proportional(12.5),
+            TEXT,
+        );
+    }
+    let detail = layout
+        .project_cwd
+        .as_deref()
+        .map(folder_name)
+        .unwrap_or_else(|| format!("{} tab(s)", layout.tabs.len()));
+    ui.painter().text(
+        Pos2::new(rect.left() + 34.0, rect.center().y + 8.0),
+        Align2::LEFT_CENTER,
+        truncate(&detail, 20),
+        FontId::proportional(11.0),
+        MUTED,
+    );
+    let delete_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 18.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    let delete = ui.interact(
+        delete_rect,
+        ui.scope_id()
+            .with(("sidebar-delete-layout", layout.id.as_str())),
+        Sense::click(),
+    );
+    if (response.hovered() || delete.hovered()) && !renaming {
+        icons::paint(
+            ui,
+            delete_rect.shrink(3.0),
+            Icon::X,
+            if delete.hovered() { TEXT } else { MUTED },
+        );
+    }
+    if response.hovered() && !renaming {
+        let tip = layout
+            .project_cwd
+            .as_deref()
+            .map(|cwd| format!("Open {} · {cwd} · double-click to rename", layout.name))
+            .unwrap_or_else(|| format!("Open {} · double-click to rename", layout.name));
+        response.clone().on_hover_text(tip);
+    }
+    if !renaming {
+        response.context_menu(|ui| {
+            if ui.button("Rename").clicked() {
+                *rename = Some(LayoutRename {
+                    id: layout.id.clone(),
+                    draft: layout.name.clone(),
+                    focus: true,
+                });
+                ui.close();
+            }
+        });
+    }
+    if let Some(name) = renamed {
+        *rename = None;
+        LayoutRowAction::Rename { name }
+    } else if delete.clicked() {
+        *rename = None;
+        LayoutRowAction::Delete
+    } else if !renaming && response.double_clicked() {
+        *rename = Some(LayoutRename {
+            id: layout.id.clone(),
+            draft: layout.name.clone(),
+            focus: true,
+        });
+        LayoutRowAction::None
+    } else if !renaming && response.clicked() {
+        LayoutRowAction::Load
+    } else {
+        LayoutRowAction::None
+    }
+}
+
+pub fn env_tag_color(tag: EnvTag) -> Color32 {
+    match tag {
+        EnvTag::Local => Color32::from_rgb(0x34, 0xD3, 0x99),
+        EnvTag::Staging => Color32::from_rgb(0xF5, 0xB9, 0x4A),
+        EnvTag::Prod => Color32::from_rgb(0xF4, 0x71, 0x71),
+    }
 }
 
 fn paint_empty(ui: &mut egui::Ui, label: &str) {

@@ -9,7 +9,7 @@ pub mod paths;
 
 pub use framing::{FrameError, MAX_FRAME_LEN, read_frame, write_frame};
 pub use layout::{
-    LAYOUT_VERSION, LayoutNode, LayoutSnapshot, PaneLayout, SplitDirWire, TabSnapshot,
+    EnvTag, LAYOUT_VERSION, LayoutNode, LayoutSnapshot, PaneLayout, SplitDirWire, TabSnapshot,
 };
 pub use messages::{
     ClientKind, Envelope, Message, PROTOCOL_VERSION, PaneActivity, PaneInfo, PaneSnapshot,

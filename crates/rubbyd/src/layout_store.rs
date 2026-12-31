@@ -60,6 +60,7 @@ mod tests {
             tabs: vec![TabSnapshot {
                 id: 2,
                 badge: "CMD".into(),
+                name: "tab1".into(),
                 focused_pane_id: 3,
                 layout: LayoutNode::Leaf { pane_id: 3 },
                 panes: vec![PaneLayout {
@@ -70,7 +71,9 @@ mod tests {
                     badge: "CMD".into(),
                     title: "CMD".into(),
                     last_status: PaneActivity::Idle,
+                    env_tag: None,
                 }],
+                env_tag: None,
             }],
         };
         save_layout_to(&path, &layout).unwrap();

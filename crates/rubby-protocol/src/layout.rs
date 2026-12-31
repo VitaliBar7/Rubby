@@ -27,6 +27,34 @@ pub enum LayoutNode {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvTag {
+    Local,
+    Staging,
+    Prod,
+}
+
+impl EnvTag {
+    pub const ALL: [Self; 3] = [Self::Local, Self::Staging, Self::Prod];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "LOCAL",
+            Self::Staging => "STAGING",
+            Self::Prod => "PROD",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Local => "Local environment",
+            Self::Staging => "Staging environment",
+            Self::Prod => "Production environment",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaneLayout {
     pub id: u64,
@@ -36,15 +64,21 @@ pub struct PaneLayout {
     pub badge: String,
     pub title: String,
     pub last_status: PaneActivity,
+    #[serde(default)]
+    pub env_tag: Option<EnvTag>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
     pub id: u64,
     pub badge: String,
+    #[serde(default)]
+    pub name: String,
     pub focused_pane_id: u64,
     pub layout: LayoutNode,
     pub panes: Vec<PaneLayout>,
+    #[serde(default)]
+    pub env_tag: Option<EnvTag>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -59,6 +59,7 @@ pub struct PickerState {
     pub request_focus: bool,
     pub target: SplitTarget,
     pub anchor: Option<Rect>,
+    pub ignore_dim_close: bool,
 }
 
 impl PickerState {
@@ -73,11 +74,12 @@ impl PickerState {
             request_focus: true,
             target,
             anchor,
+            ignore_dim_close: true,
         }
     }
 }
 
-pub fn show(ctx: &egui::Context, state: &mut PickerState, profiles: &[Profile]) -> PickerAction {
+pub fn show(ui: &mut egui::Ui, state: &mut PickerState, profiles: &[Profile]) -> PickerAction {
     let filtered: Vec<&Profile> = profiles
         .iter()
         .filter(|profile| profile.matches_query(state.query.trim()))
@@ -87,78 +89,97 @@ pub fn show(ctx: &egui::Context, state: &mut PickerState, profiles: &[Profile]) 
     }
 
     let mut action = PickerAction::None;
+    let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
+    let layer_id = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("profile-picker"));
 
-    egui::Area::new(egui::Id::unique("profile-picker-dim"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .movable(false)
-        .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-            if response.clicked() {
-                action = PickerAction::Close;
-            }
-        });
+    // CentralPanel consumes the root Ui, so its leftover clip rect is empty.
+    // Expand it before painting the overlay, otherwise the picker stays invisible
+    // while still capturing clicks.
+    ui.set_clip_rect(screen);
+    ui.set_max_size(screen.size());
+
+    let mut overlay = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("profile-picker-overlay")
+            .layer_id(layer_id)
+            .max_rect(screen)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    overlay.set_clip_rect(screen);
+
+    let dim = overlay.interact(screen, overlay.scope_id().with("dim"), Sense::click());
+    overlay
+        .painter()
+        .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+    if dim.clicked() && !state.ignore_dim_close {
+        action = PickerAction::Close;
+    }
 
     let card_height = card_height(filtered.len());
     let card_pos = picker_pos(screen, state.anchor, card_height);
+    let card_rect = Rect::from_min_size(card_pos, Vec2::new(CARD_WIDTH, card_height));
+    overlay.interact(card_rect, overlay.scope_id().with("card"), Sense::click());
 
-    egui::Area::new(egui::Id::unique("profile-picker-card"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(card_pos)
-        .movable(false)
-        .show(ctx, |ui| {
-            ui.set_width(CARD_WIDTH);
-            let frame = egui::Frame::NONE
-                .fill(BG)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(10.0)
-                .inner_margin(0.0);
-            frame.show(ui, |ui| {
-                ui.set_width(CARD_WIDTH);
-                draw_search(ui, state);
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0, DIVIDER),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new(state.target.heading())
-                            .strong()
-                            .color(Color32::WHITE)
-                            .size(14.0),
-                    );
-                });
-                ui.add_space(6.0);
-
-                if filtered.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(egui::RichText::new("No matching profiles").color(MUTED));
-                    });
-                    ui.add_space(12.0);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for (index, profile) in filtered.iter().enumerate() {
-                                if draw_row(ui, profile, index == state.selected) {
-                                    action = PickerAction::Launch((*profile).clone());
-                                }
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-            });
+    let mut card_ui = overlay.new_child(
+        egui::UiBuilder::new()
+            .id_salt("profile-picker-card")
+            .layer_id(layer_id)
+            .max_rect(card_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    card_ui.set_clip_rect(screen);
+    card_ui.set_width(CARD_WIDTH);
+    let frame = egui::Frame::NONE
+        .fill(BG)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(10.0)
+        .inner_margin(0.0);
+    frame.show(&mut card_ui, |ui| {
+        ui.set_width(CARD_WIDTH);
+        draw_search(ui, state);
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, DIVIDER),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(
+                egui::RichText::new(state.target.heading())
+                    .strong()
+                    .color(Color32::WHITE)
+                    .size(14.0),
+            );
         });
+        ui.add_space(6.0);
+
+        if filtered.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new("No matching profiles").color(MUTED));
+            });
+            ui.add_space(12.0);
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (index, profile) in filtered.iter().enumerate() {
+                        if draw_row(ui, profile, index == state.selected) {
+                            action = PickerAction::Launch((*profile).clone());
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+        }
+    });
 
     if action == PickerAction::None {
-        action = handle_keys(ctx, state, &filtered);
+        action = handle_keys(&ctx, state, &filtered);
+    }
+    if !ctx.input(|input| input.pointer.any_down()) {
+        state.ignore_dim_close = false;
     }
     action
 }

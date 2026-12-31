@@ -35,6 +35,7 @@ fn layout_save_and_restore_across_daemon_restart() {
         tabs: vec![TabSnapshot {
             id: 2,
             badge: "CMD".into(),
+            name: "tab1".into(),
             focused_pane_id: 3,
             layout: LayoutNode::Leaf { pane_id: 3 },
             panes: vec![PaneLayout {
@@ -45,7 +46,9 @@ fn layout_save_and_restore_across_daemon_restart() {
                 badge: "CMD".into(),
                 title: "CMD".into(),
                 last_status: PaneActivity::Running,
+                env_tag: None,
             }],
+            env_tag: None,
         }],
     };
     match client.request(Message::SaveLayout {

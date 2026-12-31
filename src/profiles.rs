@@ -282,26 +282,73 @@ fn find_vs_dev_cmd_under(vs_root: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn serial_ports() -> Vec<String> {
-    let output = std::process::Command::new("reg")
-        .args(["query", r"HKLM\HARDWARE\DEVICEMAP\SERIALCOMM"])
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
     };
-    if !output.status.success() {
+
+    let subkey: Vec<u16> = "HARDWARE\\DEVICEMAP\\SERIALCOMM\0".encode_utf16().collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if opened != ERROR_SUCCESS {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+
     let mut ports = Vec::new();
-    for line in text.lines() {
-        if let Some(port) = line.split_whitespace().last()
-            && port.to_ascii_uppercase().starts_with("COM")
-            && !ports.iter().any(|existing| existing == port)
-        {
-            ports.push(port.to_string());
+    let mut index = 0;
+    loop {
+        let mut name = [0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut data = [0u8; 512];
+        let mut data_len = data.len() as u32;
+        let mut value_type = 0u32;
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut value_type,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
         }
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        if let Some(port) = utf16_reg_sz(&data, data_len)
+            && port.to_ascii_uppercase().starts_with("COM")
+            && !ports.iter().any(|existing| existing == &port)
+        {
+            ports.push(port);
+        }
+        index += 1;
+    }
+    unsafe {
+        RegCloseKey(hkey);
     }
     ports
+}
+
+#[cfg(windows)]
+fn utf16_reg_sz(data: &[u8], data_len: u32) -> Option<String> {
+    let byte_len = (data_len as usize).min(data.len());
+    if byte_len < 2 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(byte_len / 2);
+    for chunk in data[..byte_len].chunks_exact(2) {
+        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    let port = String::from_utf16_lossy(&units);
+    (!port.is_empty()).then_some(port)
 }
 
 #[cfg(not(windows))]

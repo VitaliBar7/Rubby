@@ -2,13 +2,23 @@
 
 use eframe::egui::{Pos2, Rect};
 use rubby_protocol::{
-    LayoutNode, LayoutSnapshot, PaneActivity, PaneLayout, SplitDirWire, TabSnapshot,
+    EnvTag, LayoutNode, LayoutSnapshot, PaneActivity, PaneLayout, SplitDirWire, TabSnapshot,
 };
 
 use crate::config::{AppConfig, CursorStyle, ThemePreset};
 use crate::terminal::{Terminal, TerminalNotice};
 
-const SPLIT_GAP: f32 = 3.0;
+pub const SPLIT_GAP: f32 = 8.0;
+
+#[derive(Debug, Clone)]
+pub struct SplitDivider {
+    pub path: Vec<bool>,
+    pub dir: SplitDir,
+    pub rect: Rect,
+    pub bounds: Rect,
+    pub first_leaves: Vec<u64>,
+    pub second_leaves: Vec<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitDir {
@@ -41,6 +51,17 @@ impl Layout {
         new_id: u64,
         new_first: bool,
     ) -> bool {
+        self.split_leaf_at_ratio(target, dir, new_id, new_first, 0.5)
+    }
+
+    pub fn split_leaf_at_ratio(
+        &mut self,
+        target: u64,
+        dir: SplitDir,
+        new_id: u64,
+        new_first: bool,
+        ratio: f32,
+    ) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
                 let existing = Self::Leaf(target);
@@ -52,7 +73,7 @@ impl Layout {
                 };
                 *self = Self::Split {
                     dir,
-                    ratio: 0.5,
+                    ratio: ratio.clamp(0.15, 0.85),
                     first: Box::new(first),
                     second: Box::new(second),
                 };
@@ -60,8 +81,8 @@ impl Layout {
             }
             Self::Leaf(_) => false,
             Self::Split { first, second, .. } => {
-                first.split_leaf_at(target, dir, new_id, new_first)
-                    || second.split_leaf_at(target, dir, new_id, new_first)
+                first.split_leaf_at_ratio(target, dir, new_id, new_first, ratio)
+                    || second.split_leaf_at_ratio(target, dir, new_id, new_first, ratio)
             }
         }
     }
@@ -112,6 +133,75 @@ impl Layout {
         }
     }
 
+    pub fn leaves(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf(id) => out.push(*id),
+            Self::Split { first, second, .. } => {
+                first.leaves(out);
+                second.leaves(out);
+            }
+        }
+    }
+
+    pub fn split_dividers(&self, rect: Rect, out: &mut Vec<SplitDivider>) {
+        self.split_dividers_at(rect, &mut Vec::new(), out);
+    }
+
+    fn split_dividers_at(&self, rect: Rect, path: &mut Vec<bool>, out: &mut Vec<SplitDivider>) {
+        let Self::Split {
+            dir,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let ratio = ratio.clamp(0.15, 0.85);
+        let (first_rect, divider, second_rect) = split_rects(rect, *dir, ratio);
+        let mut first_leaves = Vec::new();
+        let mut second_leaves = Vec::new();
+        first.leaves(&mut first_leaves);
+        second.leaves(&mut second_leaves);
+        out.push(SplitDivider {
+            path: path.clone(),
+            dir: *dir,
+            rect: divider,
+            bounds: rect,
+            first_leaves,
+            second_leaves,
+        });
+        path.push(false);
+        first.split_dividers_at(first_rect, path, out);
+        path.pop();
+        path.push(true);
+        second.split_dividers_at(second_rect, path, out);
+        path.pop();
+    }
+
+    pub fn set_ratio_at(&mut self, path: &[bool], ratio: f32) -> bool {
+        match self {
+            Self::Split {
+                ratio: current,
+                first,
+                second,
+                ..
+            } => {
+                if let Some((head, tail)) = path.split_first() {
+                    if *head {
+                        second.set_ratio_at(tail, ratio)
+                    } else {
+                        first.set_ratio_at(tail, ratio)
+                    }
+                } else {
+                    *current = ratio.clamp(0.15, 0.85);
+                    true
+                }
+            }
+            Self::Leaf(_) => false,
+        }
+    }
+
     pub fn pane_rects(&self, rect: Rect, out: &mut Vec<(u64, Rect)>) {
         match self {
             Self::Leaf(id) => out.push((*id, rect)),
@@ -122,24 +212,9 @@ impl Layout {
                 second,
             } => {
                 let ratio = ratio.clamp(0.15, 0.85);
-                match dir {
-                    SplitDir::Horizontal => {
-                        let split = rect.left() + (rect.width() - SPLIT_GAP) * ratio;
-                        let left = Rect::from_min_max(rect.min, Pos2::new(split, rect.bottom()));
-                        let right =
-                            Rect::from_min_max(Pos2::new(split + SPLIT_GAP, rect.top()), rect.max);
-                        first.pane_rects(left, out);
-                        second.pane_rects(right, out);
-                    }
-                    SplitDir::Vertical => {
-                        let split = rect.top() + (rect.height() - SPLIT_GAP) * ratio;
-                        let top = Rect::from_min_max(rect.min, Pos2::new(rect.right(), split));
-                        let bottom =
-                            Rect::from_min_max(Pos2::new(rect.left(), split + SPLIT_GAP), rect.max);
-                        first.pane_rects(top, out);
-                        second.pane_rects(bottom, out);
-                    }
-                }
+                let (first_rect, _, second_rect) = split_rects(rect, *dir, ratio);
+                first.pane_rects(first_rect, out);
+                second.pane_rects(second_rect, out);
             }
         }
     }
@@ -193,6 +268,7 @@ pub struct Pane {
     pub command: String,
     pub args: Vec<String>,
     pub cwd: Option<String>,
+    pub env_tag: Option<EnvTag>,
     pub exited: bool,
     pub error: Option<String>,
     pub last_grid: (u16, u16),
@@ -224,6 +300,7 @@ impl Pane {
             command,
             args,
             cwd: None,
+            env_tag: None,
             exited: false,
             error: None,
             last_grid: (cols, rows),
@@ -238,6 +315,13 @@ impl Pane {
         }
         if seq != 0 {
             self.last_seq = seq;
+        }
+        if let Some(title) = osc_title(bytes) {
+            self.title = if title.trim().is_empty() {
+                self.badge.clone()
+            } else {
+                title
+            };
         }
         self.terminal.process(bytes)
     }
@@ -254,6 +338,13 @@ impl Pane {
         let replies = self.terminal.process(output);
         self.last_seq = seq;
         let _ = self.terminal.take_notices();
+        if let Some(title) = osc_title(output) {
+            self.title = if title.trim().is_empty() {
+                self.badge.clone()
+            } else {
+                title
+            };
+        }
         replies
     }
 
@@ -308,6 +399,7 @@ impl Pane {
             badge: self.badge.clone(),
             title: self.title.clone(),
             last_status: self.status,
+            env_tag: self.env_tag,
         }
     }
 }
@@ -319,9 +411,11 @@ pub enum TabKind {
 
 pub struct TerminalTab {
     pub badge: String,
+    pub name: String,
     pub layout: Layout,
     pub focused: u64,
     pub panes: Vec<Pane>,
+    pub env_tag: Option<EnvTag>,
 }
 
 impl TerminalTab {
@@ -330,9 +424,20 @@ impl TerminalTab {
         let badge = pane.badge.clone();
         Self {
             badge,
+            name: String::new(),
             layout: Layout::Leaf(pane_id),
             focused: pane_id,
             panes: vec![pane],
+            env_tag: None,
+        }
+    }
+
+    pub fn display_name(&self, number: usize) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            default_tab_name(number)
+        } else {
+            name.to_string()
         }
     }
 
@@ -382,10 +487,10 @@ impl Tab {
         matches!(self.kind, TabKind::Settings)
     }
 
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match &self.kind {
-            TabKind::Terminal(tab) => &tab.badge,
-            TabKind::Settings => "Settings",
+            TabKind::Terminal(tab) => tab.display_name(1),
+            TabKind::Settings => "Settings".into(),
         }
     }
 
@@ -486,6 +591,47 @@ impl Workspace {
         self.tabs.iter().filter(|tab| !tab.is_settings()).count()
     }
 
+    pub fn terminal_number(&self, index: usize) -> usize {
+        self.tabs
+            .iter()
+            .take(index.saturating_add(1))
+            .filter(|tab| !tab.is_settings())
+            .count()
+            .max(1)
+    }
+
+    pub fn tab_display_name(&self, index: usize) -> String {
+        let Some(tab) = self.tabs.get(index) else {
+            return String::new();
+        };
+        if tab.is_settings() {
+            return "Settings".into();
+        }
+        tab.terminal_tab()
+            .map(|term| term.display_name(self.terminal_number(index)))
+            .unwrap_or_else(|| default_tab_name(1))
+    }
+
+    pub fn set_tab_name(&mut self, tab_id: u64, name: String) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let Some(term) = tab.terminal_tab_mut() else {
+            return false;
+        };
+        term.name = name.trim().to_string();
+        true
+    }
+
+    pub fn freeze_tab_name(&mut self, index: usize) {
+        let name = self.tab_display_name(index);
+        if let Some(term) = self.tabs.get_mut(index).and_then(Tab::terminal_tab_mut)
+            && term.name.trim().is_empty()
+        {
+            term.name = name;
+        }
+    }
+
     pub fn open_or_focus_settings(&mut self) {
         if let Some(index) = self.settings_index() {
             self.active = index;
@@ -561,6 +707,11 @@ impl Workspace {
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.tile_all = false;
+    }
+
+    pub fn take_tab_by_id(&mut self, tab_id: u64) -> Option<Tab> {
+        let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+        self.take_terminal_tab(index)
     }
 
     pub fn close_tab(&mut self, index: usize) -> Vec<u64> {
@@ -734,6 +885,15 @@ impl Workspace {
         None
     }
 
+    pub fn pane_env_tag(&self, pane_id: u64) -> Option<EnvTag> {
+        for tab in &self.tabs {
+            if let Some(pane) = tab.terminal_tab().and_then(|term| term.pane(pane_id)) {
+                return pane.env_tag;
+            }
+        }
+        None
+    }
+
     pub fn tab_index_for_pane(&self, pane_id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| {
             tab.terminal_tab()
@@ -811,9 +971,11 @@ impl Workspace {
             tabs.push(TabSnapshot {
                 id: tab.id,
                 badge: term.badge.clone(),
+                name: term.display_name(self.terminal_number(index)),
                 focused_pane_id: term.focused,
                 layout: term.layout.to_node(),
                 panes: term.panes.iter().map(Pane::layout_meta).collect(),
+                env_tag: term.env_tag,
             });
         }
         if active_tab_id == 0
@@ -838,7 +1000,9 @@ impl Workspace {
             let mut tab_panes = Vec::new();
             for meta in &tab.panes {
                 if let Some(index) = panes.iter().position(|pane| pane.id == meta.id) {
-                    tab_panes.push(panes.remove(index));
+                    let mut pane = panes.remove(index);
+                    pane.env_tag = meta.env_tag;
+                    tab_panes.push(pane);
                 }
             }
             if tab_panes.is_empty() {
@@ -848,9 +1012,11 @@ impl Workspace {
                 id: tab.id,
                 kind: TabKind::Terminal(TerminalTab {
                     badge: tab.badge.clone(),
+                    name: tab.name.clone(),
                     layout: Layout::from_node(&tab.layout),
                     focused: tab.focused_pane_id,
                     panes: tab_panes,
+                    env_tag: tab.env_tag,
                 }),
             });
             self.next_id = self.next_id.max(tab.id + 1);
@@ -870,6 +1036,10 @@ impl Workspace {
     }
 }
 
+pub fn default_tab_name(number: usize) -> String {
+    format!("tab{}", number.max(1))
+}
+
 pub fn badge_for_shell(shell: &str) -> String {
     let lower = shell.to_ascii_lowercase();
     if lower.contains("pwsh") || lower.contains("powershell") {
@@ -886,6 +1056,65 @@ pub fn badge_for_shell(shell: &str) -> String {
         "fish".into()
     } else {
         "Shell".into()
+    }
+}
+
+fn osc_title(bytes: &[u8]) -> Option<String> {
+    let mut found = None;
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b']' && (bytes[i + 2] == b'0' || bytes[i + 2] == b'2')
+        {
+            let mut start = i + 3;
+            if start < bytes.len() && bytes[start] == b';' {
+                start += 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    if bytes[end] == 0x07 {
+                        found = Some(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                        i = end + 1;
+                        break;
+                    }
+                    if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
+                        found = Some(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                        i = end + 2;
+                        break;
+                    }
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    break;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn split_rects(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect, Rect) {
+    match dir {
+        SplitDir::Horizontal => {
+            let split = rect.left() + (rect.width() - SPLIT_GAP) * ratio;
+            let first = Rect::from_min_max(rect.min, Pos2::new(split, rect.bottom()));
+            let divider = Rect::from_min_max(
+                Pos2::new(split, rect.top()),
+                Pos2::new(split + SPLIT_GAP, rect.bottom()),
+            );
+            let second = Rect::from_min_max(Pos2::new(split + SPLIT_GAP, rect.top()), rect.max);
+            (first, divider, second)
+        }
+        SplitDir::Vertical => {
+            let split = rect.top() + (rect.height() - SPLIT_GAP) * ratio;
+            let first = Rect::from_min_max(rect.min, Pos2::new(rect.right(), split));
+            let divider = Rect::from_min_max(
+                Pos2::new(rect.left(), split),
+                Pos2::new(rect.right(), split + SPLIT_GAP),
+            );
+            let second = Rect::from_min_max(Pos2::new(rect.left(), split + SPLIT_GAP), rect.max);
+            (first, divider, second)
+        }
     }
 }
 
@@ -916,5 +1145,80 @@ pub fn default_shell_args(program: &str) -> Vec<String> {
         vec!["-NoLogo".into()]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn pane(id: u64, badge: &str) -> Pane {
+        Pane::local(
+            id,
+            80,
+            24,
+            badge.into(),
+            "cmd.exe".into(),
+            Vec::new(),
+            &AppConfig::default(),
+        )
+    }
+
+    #[test]
+    fn unnamed_tabs_use_tab_numbers() {
+        let mut workspace = Workspace::empty();
+        workspace.add_tab(pane(1, "CMD"));
+        workspace.add_tab(pane(2, "PowerShell"));
+        assert_eq!(workspace.tab_display_name(0), "tab1");
+        assert_eq!(workspace.tab_display_name(1), "tab2");
+        workspace.set_tab_name(workspace.tabs[1].id, "build".into());
+        assert_eq!(workspace.tab_display_name(1), "build");
+        workspace.close_tab(0);
+        assert_eq!(workspace.tab_display_name(0), "build");
+    }
+
+    #[test]
+    fn snapshot_keeps_custom_tab_name() {
+        let mut workspace = Workspace::empty();
+        workspace.add_tab(pane(1, "CMD"));
+        workspace.set_tab_name(workspace.tabs[0].id, "logs".into());
+        let snapshot = workspace.snapshot_layout();
+        assert_eq!(snapshot.tabs[0].name, "logs");
+        let mut restored = Workspace::empty();
+        restored.restore_layout(&snapshot, vec![pane(1, "CMD")]);
+        assert_eq!(restored.tab_display_name(0), "logs");
+    }
+
+    #[test]
+    fn split_dividers_sit_between_panes_and_resize() {
+        let mut layout = Layout::Leaf(1);
+        assert!(layout.split_leaf(1, SplitDir::Horizontal, 2));
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 100.0));
+        let mut panes = Vec::new();
+        layout.pane_rects(bounds, &mut panes);
+        let mut dividers = Vec::new();
+        layout.split_dividers(bounds, &mut dividers);
+        assert_eq!(dividers.len(), 1);
+        assert_eq!(dividers[0].first_leaves, vec![1]);
+        assert_eq!(dividers[0].second_leaves, vec![2]);
+        assert!(dividers[0].rect.width() >= SPLIT_GAP - 0.1);
+        assert!(layout.set_ratio_at(&[], 0.7));
+        let mut resized = Vec::new();
+        layout.pane_rects(bounds, &mut resized);
+        assert!(resized[0].1.width() > panes[0].1.width());
+    }
+
+    #[test]
+    fn osc_title_reads_window_title_sequences() {
+        assert_eq!(
+            osc_title(b"\x1b]0;claude\x07prompt"),
+            Some("claude".into())
+        );
+        assert_eq!(
+            osc_title(b"\x1b]2;Claude Code\x1b\\"),
+            Some("Claude Code".into())
+        );
+        assert_eq!(osc_title(b"no title here"), None);
     }
 }

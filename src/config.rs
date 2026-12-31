@@ -16,17 +16,28 @@ pub const MAX_SCROLLBACK: usize = 200_000;
 pub enum ThemePreset {
     #[default]
     Dark,
+    CatppuccinMocha,
+    TokyoNight,
     Dracula,
     OneDark,
     Light,
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 4] = [Self::Dark, Self::Dracula, Self::OneDark, Self::Light];
+    pub const ALL: [Self; 6] = [
+        Self::Dark,
+        Self::CatppuccinMocha,
+        Self::TokyoNight,
+        Self::Dracula,
+        Self::OneDark,
+        Self::Light,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Dark => "Dark",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::TokyoNight => "Tokyo Night",
             Self::Dracula => "Dracula",
             Self::OneDark => "One Dark",
             Self::Light => "Light",

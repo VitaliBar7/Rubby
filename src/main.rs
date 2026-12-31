@@ -1,13 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod claude_link;
 mod clipboard;
 mod config;
 mod daemon_client;
 mod icons;
+mod links;
 mod logo;
+mod palette;
 mod profile_picker;
 mod profiles;
+mod saved_layouts;
+mod search_ui;
 mod settings_ui;
 mod sidebar;
 mod tabs;

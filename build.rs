@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -10,11 +10,7 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let profile_dir = out_dir
-        .ancestors()
-        .nth(3)
-        .expect("OUT_DIR should be target/<profile>/build/<pkg>/out")
-        .to_path_buf();
+    let profile_dir = profile_dir_from_out_dir(&out_dir);
     let exe_name = if cfg!(windows) {
         "rubbyd.exe"
     } else {
@@ -52,4 +48,13 @@ fn main() {
             dest.display()
         )
     });
+}
+
+fn profile_dir_from_out_dir(out_dir: &Path) -> PathBuf {
+    out_dir
+        .ancestors()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .expect("OUT_DIR should be inside target/<profile>/build/")
 }
