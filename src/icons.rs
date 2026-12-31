@@ -20,6 +20,10 @@ pub enum Icon {
     PanelLeft,
     Folder,
     Bot,
+    ArrowLeftRight,
+    ArrowRightLeft,
+    ArrowUpDown,
+    ArrowDownUp,
 }
 
 impl Icon {
@@ -41,6 +45,10 @@ impl Icon {
             Self::PanelLeft => "panel-left",
             Self::Folder => "folder",
             Self::Bot => "bot",
+            Self::ArrowLeftRight => "arrow-left-right",
+            Self::ArrowRightLeft => "arrow-right-left",
+            Self::ArrowUpDown => "arrow-up-down",
+            Self::ArrowDownUp => "arrow-down-up",
         }
     }
 
@@ -62,6 +70,10 @@ impl Icon {
             Self::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
             Self::Folder => include_bytes!("../assets/icons/folder.svg"),
             Self::Bot => include_bytes!("../assets/icons/bot.svg"),
+            Self::ArrowLeftRight => include_bytes!("../assets/icons/arrow-left-right.svg"),
+            Self::ArrowRightLeft => include_bytes!("../assets/icons/arrow-right-left.svg"),
+            Self::ArrowUpDown => include_bytes!("../assets/icons/arrow-up-down.svg"),
+            Self::ArrowDownUp => include_bytes!("../assets/icons/arrow-down-up.svg"),
         }
     }
 }

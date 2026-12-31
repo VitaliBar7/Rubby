@@ -1,12 +1,13 @@
-//! Opt-in Claude Code context sharing from a split divider.
+//! Opt-in Claude Code and Cursor agent context sharing from a split divider.
 
 use std::path::Path;
 use std::process::Command;
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::icons::{self, Icon};
 use crate::sidebar;
-use crate::tabs::{Pane, SplitDivider};
+use crate::tabs::{Pane, SplitDir, SplitDivider};
 
 #[derive(Clone, Debug)]
 pub struct PaneMeta {
@@ -29,7 +30,9 @@ impl PaneMeta {
     }
 }
 
-const LINK_SIZE: f32 = 16.0;
+const LINK_SIZE: f32 = 20.0;
+const LINK_RADIUS: f32 = 5.0;
+const LINK_ICON: f32 = 12.0;
 const MENU_W: f32 = 248.0;
 const ACCENT: Color32 = Color32::from_rgb(0x1F, 0x7A, 0x63);
 const BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x22);
@@ -52,6 +55,7 @@ pub struct ClaudeMenu {
     pub include_meta: bool,
     pub submit_enter: bool,
     pub claude_choices: Vec<(u64, String)>,
+    pub target_name: String,
     pub detached: Option<usize>,
 }
 
@@ -64,23 +68,37 @@ pub enum ClaudeMenuAction {
     SelectTarget(u64),
 }
 
-pub fn is_claude_pane(pane: &PaneMeta) -> bool {
+pub fn is_share_target(pane: &PaneMeta) -> bool {
+    share_target_name(pane).is_some()
+}
+
+pub fn share_target_name(pane: &PaneMeta) -> Option<&'static str> {
+    let hay = pane_haystack(pane);
+    if hay.contains("cursor-agent") || hay.contains("cursor agent") {
+        Some("Cursor")
+    } else if hay.contains("claude") {
+        Some("Claude")
+    } else {
+        None
+    }
+}
+
+pub fn share_target_label(pane: &PaneMeta) -> String {
+    let name = share_target_name(pane).unwrap_or("agent");
+    if !pane.title.trim().is_empty() && pane.title != pane.badge {
+        format!("{name} · {}", pane.title)
+    } else {
+        name.to_string()
+    }
+}
+
+fn pane_haystack(pane: &PaneMeta) -> String {
     let mut hay = format!("{} {} {}", pane.command, pane.badge, pane.title);
     for arg in &pane.args {
         hay.push(' ');
         hay.push_str(arg);
     }
-    hay.to_ascii_lowercase().contains("claude")
-}
-
-pub fn claude_label(pane: &PaneMeta) -> String {
-    if !pane.title.trim().is_empty() {
-        pane.title.clone()
-    } else if !pane.badge.trim().is_empty() {
-        pane.badge.clone()
-    } else {
-        format!("pane {}", pane.id)
-    }
+    hay.to_ascii_lowercase()
 }
 
 pub fn resolve_link_panes(
@@ -90,7 +108,7 @@ pub fn resolve_link_panes(
 ) -> Option<(u64, u64)> {
     let claude_ids: Vec<u64> = panes
         .iter()
-        .filter(|pane| is_claude_pane(pane))
+        .filter(|pane| is_share_target(pane))
         .map(|pane| pane.id)
         .collect();
     if claude_ids.is_empty() {
@@ -166,20 +184,25 @@ pub fn paint_link_button(
     } else {
         BG
     };
-    ui.painter().circle_filled(rect.center(), LINK_SIZE * 0.5, fill);
-    ui.painter().circle_stroke(
-        rect.center(),
-        LINK_SIZE * 0.5,
+    ui.painter().rect_filled(rect, LINK_RADIUS, fill);
+    ui.painter().rect_stroke(
+        rect,
+        LINK_RADIUS,
         Stroke::new(1.0, if linked { ACCENT } else { BORDER }),
+        egui::StrokeKind::Inside,
     );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "C",
-        FontId::proportional(10.0),
-        TEXT,
-    );
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(LINK_ICON));
+    icons::paint(ui, icon_rect, link_icon(divider.dir, linked), TEXT);
     response
+}
+
+fn link_icon(dir: SplitDir, linked: bool) -> Icon {
+    match (dir, linked) {
+        (SplitDir::Horizontal, false) => Icon::ArrowLeftRight,
+        (SplitDir::Horizontal, true) => Icon::ArrowRightLeft,
+        (SplitDir::Vertical, false) => Icon::ArrowUpDown,
+        (SplitDir::Vertical, true) => Icon::ArrowDownUp,
+    }
 }
 
 pub fn show_menu(ui: &mut egui::Ui, menu: &mut ClaudeMenu) -> ClaudeMenuAction {
@@ -196,19 +219,16 @@ pub fn show_menu(ui: &mut egui::Ui, menu: &mut ClaudeMenu) -> ClaudeMenuAction {
                 .show(ui, |ui| {
                     ui.set_width(MENU_W);
                     ui.label(
-                        egui::RichText::new("Share context with Claude")
+                        egui::RichText::new(format!("Share context with {}", menu.target_name))
                             .color(TEXT)
                             .strong(),
                     );
                     ui.add_space(6.0);
                     if menu.claude_choices.len() > 1 {
-                        ui.label(egui::RichText::new("Claude pane").color(MUTED).small());
+                        ui.label(egui::RichText::new("Agent pane").color(MUTED).small());
                         for (id, label) in &menu.claude_choices {
                             let selected = *id == menu.target;
-                            if ui
-                                .selectable_label(selected, label)
-                                .clicked()
-                            {
+                            if ui.selectable_label(selected, label).clicked() {
                                 action = ClaudeMenuAction::SelectTarget(*id);
                             }
                         }
@@ -246,11 +266,7 @@ pub fn show_menu(ui: &mut egui::Ui, menu: &mut ClaudeMenu) -> ClaudeMenuAction {
     action
 }
 
-pub fn build_payload(
-    body: &str,
-    cwd: Option<&str>,
-    include_meta: bool,
-) -> String {
+pub fn build_payload(body: &str, cwd: Option<&str>, include_meta: bool) -> String {
     let mut out = String::new();
     if include_meta {
         out.push_str("[Rubby context]\n");
@@ -310,9 +326,20 @@ mod tests {
 
     #[test]
     fn detects_claude_from_command_or_title() {
-        assert!(is_claude_pane(&pane(1, "claude", "shell")));
-        assert!(is_claude_pane(&pane(2, "cmd.exe", "Claude Code")));
-        assert!(!is_claude_pane(&pane(3, "cmd.exe", "CMD")));
+        assert!(is_share_target(&pane(1, "claude", "shell")));
+        assert!(is_share_target(&pane(2, "cmd.exe", "Claude Code")));
+        assert!(!is_share_target(&pane(3, "cmd.exe", "CMD")));
+    }
+
+    #[test]
+    fn detects_cursor_agent_from_command_or_title() {
+        assert!(is_share_target(&pane(1, "cursor-agent", "shell")));
+        assert!(is_share_target(&pane(2, "cmd.exe", "Cursor Agent")));
+        assert_eq!(
+            share_target_name(&pane(3, "cursor-agent.cmd", "tab1")),
+            Some("Cursor")
+        );
+        assert!(!is_share_target(&pane(4, "cursor", "Cursor")));
     }
 
     #[test]
@@ -323,10 +350,21 @@ mod tests {
         let mut dividers = Vec::new();
         layout.split_dividers(bounds, &mut dividers);
         let panes = vec![pane(1, "cmd.exe", "CMD"), pane(2, "claude", "Claude")];
-        assert_eq!(
-            resolve_link_panes(&dividers[0], 1, &panes),
-            Some((1, 2))
-        );
+        assert_eq!(resolve_link_panes(&dividers[0], 1, &panes), Some((1, 2)));
+    }
+
+    #[test]
+    fn resolves_adjacent_source_to_cursor_agent_target() {
+        let mut layout = Layout::Leaf(1);
+        assert!(layout.split_leaf(1, SplitDir::Horizontal, 2));
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 80.0));
+        let mut dividers = Vec::new();
+        layout.split_dividers(bounds, &mut dividers);
+        let panes = vec![
+            pane(1, "cmd.exe", "CMD"),
+            pane(2, "cursor-agent", "Cursor Agent"),
+        ];
+        assert_eq!(resolve_link_panes(&dividers[0], 1, &panes), Some((1, 2)));
     }
 
     #[test]

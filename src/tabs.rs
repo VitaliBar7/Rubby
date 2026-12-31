@@ -1063,7 +1063,9 @@ fn osc_title(bytes: &[u8]) -> Option<String> {
     let mut found = None;
     let mut i = 0;
     while i + 3 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b']' && (bytes[i + 2] == b'0' || bytes[i + 2] == b'2')
+        if bytes[i] == 0x1b
+            && bytes[i + 1] == b']'
+            && (bytes[i + 2] == b'0' || bytes[i + 2] == b'2')
         {
             let mut start = i + 3;
             if start < bytes.len() && bytes[start] == b';' {
@@ -1211,10 +1213,7 @@ mod tests {
 
     #[test]
     fn osc_title_reads_window_title_sequences() {
-        assert_eq!(
-            osc_title(b"\x1b]0;claude\x07prompt"),
-            Some("claude".into())
-        );
+        assert_eq!(osc_title(b"\x1b]0;claude\x07prompt"), Some("claude".into()));
         assert_eq!(
             osc_title(b"\x1b]2;Claude Code\x1b\\"),
             Some("Claude Code".into())

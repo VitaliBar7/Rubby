@@ -61,7 +61,8 @@ pub fn filter_items(items: &[PaletteItem], query: &str) -> Vec<PaletteItem> {
     items
         .iter()
         .filter(|item| {
-            item.label.to_lowercase().contains(&needle) || item.hint.to_lowercase().contains(&needle)
+            item.label.to_lowercase().contains(&needle)
+                || item.hint.to_lowercase().contains(&needle)
         })
         .cloned()
         .collect()

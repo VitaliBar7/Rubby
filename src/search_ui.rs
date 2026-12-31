@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, FontId, Key, Pos2, Rect, Stroke, Vec2};
 
+use crate::bidi::RowMap;
 use crate::terminal::SearchMatch;
 
 const BAR_H: f32 = 28.0;
@@ -67,50 +68,61 @@ pub fn show(ui: &mut egui::Ui, pane_rect: Rect, state: &mut SearchState) -> Sear
         Vec2::new(width, BAR_H),
     );
     ui.painter().rect_filled(rect, 4.0, BG);
-    ui.painter()
-        .rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
 
     let mut action = SearchAction::None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(6.0, 3.0))), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut state.query)
-                    .id(egui::Id::unique("pane-scrollback-search"))
-                    .desired_width((width - 132.0).max(72.0))
-                    .hint_text("Find")
-                    .font(FontId::proportional(13.0)),
-            );
-            if state.focus || (!response.has_focus() && !ui.input(|i| i.pointer.any_down())) {
-                response.request_focus();
-                state.focus = false;
-            }
-            if response.changed() {
-                action = SearchAction::QueryChanged;
-            }
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                action = if ui.input(|i| i.modifiers.shift) {
-                    SearchAction::Prev
-                } else {
-                    SearchAction::Next
-                };
-            }
-            ui.label(
-                egui::RichText::new(state.match_label())
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            if ui.small_button("↑").on_hover_text("Previous match").clicked() {
-                action = SearchAction::Prev;
-            }
-            if ui.small_button("↓").on_hover_text("Next match").clicked() {
-                action = SearchAction::Next;
-            }
-            if ui.small_button("×").on_hover_text("Close search").clicked() {
-                action = SearchAction::Close;
-            }
-        });
-    });
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(6.0, 3.0))),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .id(egui::Id::unique("pane-scrollback-search"))
+                        .desired_width((width - 132.0).max(72.0))
+                        .hint_text("Find")
+                        .font(FontId::proportional(13.0)),
+                );
+                if state.focus || (!response.has_focus() && !ui.input(|i| i.pointer.any_down())) {
+                    response.request_focus();
+                    state.focus = false;
+                }
+                if response.changed() {
+                    action = SearchAction::QueryChanged;
+                }
+                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                    action = if ui.input(|i| i.modifiers.shift) {
+                        SearchAction::Prev
+                    } else {
+                        SearchAction::Next
+                    };
+                }
+                ui.label(
+                    egui::RichText::new(state.match_label())
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                if ui
+                    .small_button("↑")
+                    .on_hover_text("Previous match")
+                    .clicked()
+                {
+                    action = SearchAction::Prev;
+                }
+                if ui.small_button("↓").on_hover_text("Next match").clicked() {
+                    action = SearchAction::Next;
+                }
+                if ui.small_button("×").on_hover_text("Close search").clicked() {
+                    action = SearchAction::Close;
+                }
+            });
+        },
+    );
 
     action
 }
@@ -123,6 +135,7 @@ pub fn paint_highlights(
     display_offset: usize,
     matches: &[SearchMatch],
     current: Option<SearchMatch>,
+    row_maps: &[RowMap],
 ) {
     let painter = ui.painter_at(pane_rect);
     for item in matches {
@@ -146,14 +159,17 @@ pub fn paint_highlights(
                 } else {
                     start_col + 80
                 };
-                let x = origin.x + start_col as f32 * cell.x;
                 let y = origin.y + row as f32 * cell.y;
-                let width = (end_col.saturating_sub(start_col) + 1) as f32 * cell.x;
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, cell.y)),
-                    0.0,
-                    color,
-                );
+                let map = row_maps.get(row as usize);
+                for col in start_col..=end_col {
+                    let visual_col = map.map(|row_map| row_map.visual_col(col)).unwrap_or(col);
+                    let x = origin.x + visual_col as f32 * cell.x;
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell.x, cell.y)),
+                        0.0,
+                        color,
+                    );
+                }
             }
             line += 1;
         }
@@ -167,6 +183,7 @@ pub fn paint_link_underline(
     origin: Pos2,
     display_offset: usize,
     cells: &[(i32, usize)],
+    row_maps: &[RowMap],
 ) {
     let painter = ui.painter_at(pane_rect);
     for (line, col) in cells {
@@ -174,7 +191,11 @@ pub fn paint_link_underline(
         if row < 0 {
             continue;
         }
-        let x = origin.x + *col as f32 * cell.x;
+        let visual_col = row_maps
+            .get(row as usize)
+            .map(|map| map.visual_col(*col))
+            .unwrap_or(*col);
+        let x = origin.x + visual_col as f32 * cell.x;
         let y = origin.y + row as f32 * cell.y + cell.y - 1.5;
         painter.line_segment(
             [Pos2::new(x, y), Pos2::new(x + cell.x, y)],

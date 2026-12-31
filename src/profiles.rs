@@ -289,7 +289,8 @@ fn serial_ports() -> Vec<String> {
 
     let subkey: Vec<u16> = "HARDWARE\\DEVICEMAP\\SERIALCOMM\0".encode_utf16().collect();
     let mut hkey: HKEY = std::ptr::null_mut();
-    let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let opened =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if opened != ERROR_SUCCESS {
         return Vec::new();
     }

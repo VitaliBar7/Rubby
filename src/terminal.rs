@@ -1075,7 +1075,11 @@ mod tests {
         let _ = term.process(b"Hello KEEPME\r\nsecond keepme line\r\n");
         let matches = term.find_matches("keepme");
         assert_eq!(matches.len(), 2);
-        assert!(term.scrollback_text().to_ascii_lowercase().contains("keepme"));
+        assert!(
+            term.scrollback_text()
+                .to_ascii_lowercase()
+                .contains("keepme")
+        );
         assert!(term.tail_text(1).to_ascii_lowercase().contains("keepme"));
     }
 
@@ -1093,14 +1097,7 @@ mod tests {
     #[test]
     fn cube_and_grayscale_indexes_follow_xterm() {
         let palette = Palette::for_theme(ThemePreset::CatppuccinMocha);
-        assert_eq!(
-            palette.colors[16],
-            Rgb {
-                r: 0,
-                g: 0,
-                b: 0
-            }
-        );
+        assert_eq!(palette.colors[16], Rgb { r: 0, g: 0, b: 0 });
         assert_eq!(
             palette.colors[231],
             Rgb {
@@ -1109,14 +1106,7 @@ mod tests {
                 b: 255
             }
         );
-        assert_eq!(
-            palette.colors[232],
-            Rgb {
-                r: 8,
-                g: 8,
-                b: 8
-            }
-        );
+        assert_eq!(palette.colors[232], Rgb { r: 8, g: 8, b: 8 });
         assert_eq!(
             palette.cursor(),
             ColorTheme::from_preset(ThemePreset::CatppuccinMocha).cursor

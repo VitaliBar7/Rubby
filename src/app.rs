@@ -1,6 +1,7 @@
 //! Minimal eframe application: paint the terminal grid, forward input, and
 //! repaint only when the PTY reader reports new output or the cursor blinks.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use rubby_protocol::Message;
 
 use crate::claude_link::{self, ClaudeLink, ClaudeMenu, ClaudeMenuAction};
 use crate::clipboard;
-use crate::config::{AppConfig, CursorStyle, ThemePreset};
+use crate::config::{AppConfig, CursorStyle, ThemePreset, editor_label};
 use crate::daemon_client::DaemonClient;
 use crate::icons::{self, Icon};
 use crate::links;
@@ -393,19 +394,29 @@ impl RubbyApp {
     }
 
     fn pane_any(&self, pane_id: u64) -> Option<&Pane> {
-        if let Some(pane) = self.workspace.tabs.iter().find_map(|tab| {
-            tab.terminal_tab()
-                .and_then(|term| term.pane(pane_id))
-        }) {
+        if let Some(pane) = self
+            .workspace
+            .tabs
+            .iter()
+            .find_map(|tab| tab.terminal_tab().and_then(|term| term.pane(pane_id)))
+        {
             return Some(pane);
         }
         for session in &self.detached_sessions {
-            if let Some(pane) = session.tab.terminal_tab().and_then(|term| term.pane(pane_id)) {
+            if let Some(pane) = session
+                .tab
+                .terminal_tab()
+                .and_then(|term| term.pane(pane_id))
+            {
                 return Some(pane);
             }
         }
         for session in &self.parked_sessions {
-            if let Some(pane) = session.tab.terminal_tab().and_then(|term| term.pane(pane_id)) {
+            if let Some(pane) = session
+                .tab
+                .terminal_tab()
+                .and_then(|term| term.pane(pane_id))
+            {
                 return Some(pane);
             }
         }
@@ -1252,7 +1263,7 @@ impl RubbyApp {
             return false;
         };
         let cwd = self.pane_any(pane_id).and_then(|pane| pane.cwd.clone());
-        match links::open_link(&hit.link, cwd.as_deref()) {
+        match links::open_link(&hit.link, cwd.as_deref(), &self.saved.editor_command) {
             Ok(message) => self.set_notice(message),
             Err(err) => self.set_notice(err),
         }
@@ -1289,6 +1300,7 @@ impl RubbyApp {
         match action {
             SidebarAction::None => {}
             SidebarAction::OpenProject { cwd } => self.open_or_focus_project(&cwd),
+            SidebarAction::OpenProjectInEditor { cwd } => self.open_project_in_editor(&cwd),
             SidebarAction::FocusPane { pane_id } => self.focus_any_pane(pane_id),
             SidebarAction::SaveLayout => self.open_layout_save(),
             SidebarAction::LoadLayout { id } => self.load_saved_layout(&id),
@@ -2046,6 +2058,22 @@ impl RubbyApp {
         self.prune_claude_links();
     }
 
+    fn logical_cell_at(
+        &self,
+        pane_id: u64,
+        rect: Rect,
+        pos: Pos2,
+        cell: Vec2,
+    ) -> Option<(usize, usize, bool)> {
+        let (visual_col, row, right) = cell_at(rect, pos, cell)?;
+        let snapshot = self.pane_any(pane_id)?.terminal.snapshot();
+        if row >= snapshot.rows {
+            return Some((visual_col, row, right));
+        }
+        let col = crate::bidi::logical_col_for_snapshot(&snapshot, row, visual_col);
+        Some((col, row, right))
+    }
+
     fn interact_pane(
         &mut self,
         ui: &mut egui::Ui,
@@ -2193,7 +2221,7 @@ impl RubbyApp {
                 }
             } else {
                 self.selecting_pane = Some(pane_id);
-                if let Some((col, row, right)) = cell_at(rect, pos, cell)
+                if let Some((col, row, right)) = self.logical_cell_at(pane_id, rect, pos, cell)
                     && let Some(pane) = self.workspace.pane_mut(pane_id)
                 {
                     pane.terminal.begin_selection(col, row, right);
@@ -2203,21 +2231,22 @@ impl RubbyApp {
         if self.selecting_pane == Some(pane_id)
             && pane_response.dragged()
             && let Some(pos) = pointer
-            && let Some((col, row, right)) = cell_at(rect, pos, cell)
+            && let Some((col, row, right)) = self.logical_cell_at(pane_id, rect, pos, cell)
             && let Some(pane) = self.workspace.pane_mut(pane_id)
         {
             pane.terminal.update_selection(col, row, right);
         }
         let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if let Some(pos) = pointer.filter(|pos| rect.contains(*pos))
-            && let Some((col, row, _)) = cell_at(rect, pos, cell)
+            && let Some((col, row, _)) = self.logical_cell_at(pane_id, rect, pos, cell)
             && let Some(pane) = self.workspace.pane_mut(pane_id)
         {
-            self.hovered_link = pane
-                .terminal
-                .link_at(col, row)
-                .map(|hit| (pane_id, hit));
-        } else if self.hovered_link.as_ref().is_some_and(|(id, _)| *id == pane_id) {
+            self.hovered_link = pane.terminal.link_at(col, row).map(|hit| (pane_id, hit));
+        } else if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|(id, _)| *id == pane_id)
+        {
             self.hovered_link = None;
         }
         if self
@@ -2550,8 +2579,10 @@ impl RubbyApp {
         let origin = pane_content_origin(rect);
         let font = terminal_font(&self.draft);
         let cell = self.cell_size;
+        let row_maps = crate::bidi::maps_for_snapshot(snapshot);
 
         for row in 0..snapshot.rows {
+            let row_map = &row_maps[row];
             for col in 0..snapshot.cols {
                 let cell_data = &snapshot.cells[row * snapshot.cols + col];
                 if cell_data.flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -2575,7 +2606,7 @@ impl RubbyApp {
                     bg_rgb = snapshot.palette.selection_background;
                 }
 
-                let x = origin.x + col as f32 * cell.x;
+                let x = origin.x + row_map.visual_col(col) as f32 * cell.x;
                 let y = origin.y + row as f32 * cell.y;
                 let width = if cell_data.flags.contains(Flags::WIDE_CHAR) {
                     cell.x * 2.0
@@ -2641,7 +2672,11 @@ impl RubbyApp {
             && snapshot.show_cursor
             && let Some(cursor) = snapshot.cursor
         {
-            let x = origin.x + cursor.col as f32 * cell.x;
+            let visual_col = row_maps
+                .get(cursor.row)
+                .map(|map| map.visual_col(cursor.col))
+                .unwrap_or(cursor.col);
+            let x = origin.x + visual_col as f32 * cell.x;
             let y = origin.y + cursor.row as f32 * cell.y;
             let cursor_rect = Rect::from_min_size(Pos2::new(x, y), cell);
             let cursor_color = rgb_to_color32(snapshot.palette.cursor());
@@ -2957,42 +2992,43 @@ impl RubbyApp {
         }
         let mut save = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("export-scrollback-modal")).show(ui.ctx(), |ui| {
-            ui.set_min_width(360.0);
-            ui.label(
-                egui::RichText::new("Export scrollback")
-                    .size(16.0)
-                    .color(Color32::from_rgb(0xF4, 0xF4, 0xF5)),
-            );
-            ui.add_space(6.0);
-            ui.label("Save this pane's scrollback as a .log file.");
-            ui.add_space(8.0);
-            let Some(dialog) = self.export_dialog.as_mut() else {
-                return;
-            };
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut dialog.path)
-                    .id(egui::Id::unique("export-scrollback-path"))
-                    .desired_width(340.0)
-                    .hint_text("C:\\Users\\...\\pane.log"),
-            );
-            if dialog.focus || (!response.has_focus() && !ui.input(|i| i.pointer.any_down())) {
-                response.request_focus();
-                dialog.focus = false;
-            }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                save = true;
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Export").clicked() {
+        let modal =
+            egui::Modal::new(egui::Id::unique("export-scrollback-modal")).show(ui.ctx(), |ui| {
+                ui.set_min_width(360.0);
+                ui.label(
+                    egui::RichText::new("Export scrollback")
+                        .size(16.0)
+                        .color(Color32::from_rgb(0xF4, 0xF4, 0xF5)),
+                );
+                ui.add_space(6.0);
+                ui.label("Save this pane's scrollback as a .log file.");
+                ui.add_space(8.0);
+                let Some(dialog) = self.export_dialog.as_mut() else {
+                    return;
+                };
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.path)
+                        .id(egui::Id::unique("export-scrollback-path"))
+                        .desired_width(340.0)
+                        .hint_text("C:\\Users\\...\\pane.log"),
+                );
+                if dialog.focus || (!response.has_focus() && !ui.input(|i| i.pointer.any_down())) {
+                    response.request_focus();
+                    dialog.focus = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     save = true;
                 }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
             });
-        });
         if modal.backdrop_response.clicked() {
             cancel = true;
         }
@@ -3310,6 +3346,7 @@ impl eframe::App for RubbyApp {
                                     &detached,
                                     &self.saved_layouts.layouts,
                                     self.active_layout_id.as_deref(),
+                                    &editor_label(&self.saved.editor_command),
                                     body.y,
                                     self.draft.opacity,
                                 )
@@ -3508,7 +3545,8 @@ impl RubbyApp {
             if ui.input(|i| i.pointer.any_released()) {
                 self.split_drag = None;
                 self.persist_layout();
-            } else if let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+            } else if let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
             {
                 let ratio = match drag.dir {
                     SplitDir::Horizontal => {
@@ -3531,11 +3569,8 @@ impl RubbyApp {
 
         let panes = self.panes_for_split(detached);
         for divider in dividers {
-            ui.painter().rect_filled(
-                divider.rect,
-                0.0,
-                Color32::from_rgb(0x1A, 0x1D, 0x28),
-            );
+            ui.painter()
+                .rect_filled(divider.rect, 0.0, Color32::from_rgb(0x1A, 0x1D, 0x28));
             let hit = claude_link::divider_hit_rect(divider);
             let button = claude_link::link_button_rect(divider);
             let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -3569,16 +3604,11 @@ impl RubbyApp {
             });
             let link_response = claude_link::paint_link_button(ui, divider, linked, over_button);
             if link_response.clicked() {
-                self.open_claude_link_menu(
-                    divider,
-                    focused_id,
-                    &panes,
-                    button.center(),
-                    detached,
-                );
+                self.open_claude_link_menu(divider, focused_id, &panes, button.center(), detached);
             }
             if link_response.hovered() {
-                let _ = link_response.on_hover_text("Link this split to Claude and share context");
+                let _ = link_response
+                    .on_hover_text("Link this split to Claude or Cursor and share context");
             }
         }
     }
@@ -3593,7 +3623,10 @@ impl RubbyApp {
     ) {
         let Some((source, target)) = claude_link::resolve_link_panes(divider, focused_id, panes)
         else {
-            self.set_notice("No Claude pane found. Start claude in a split pane.".into());
+            self.set_notice(
+                "No Claude or Cursor pane found. Start claude or cursor-agent in a split pane."
+                    .into(),
+            );
             return;
         };
         if !self
@@ -3603,10 +3636,16 @@ impl RubbyApp {
         {
             self.claude_links.push(ClaudeLink { source, target });
         }
+        let target_name = panes
+            .iter()
+            .find(|pane| pane.id == target)
+            .and_then(claude_link::share_target_name)
+            .unwrap_or("agent")
+            .to_string();
         let claude_choices = panes
             .iter()
-            .filter(|pane| claude_link::is_claude_pane(pane))
-            .map(|pane| (pane.id, claude_link::claude_label(pane)))
+            .filter(|pane| claude_link::is_share_target(pane))
+            .map(|pane| (pane.id, claude_link::share_target_label(pane)))
             .collect();
         self.claude_menu = Some(ClaudeMenu {
             source,
@@ -3616,9 +3655,12 @@ impl RubbyApp {
             include_meta: true,
             submit_enter: false,
             claude_choices,
+            target_name: target_name.clone(),
             detached,
         });
-        self.set_notice("Linked pane to Claude. Choose what to share.".into());
+        self.set_notice(format!(
+            "Linked pane to {target_name}. Choose what to share."
+        ));
     }
 
     fn handle_claude_menu_action(&mut self, action: ClaudeMenuAction) {
@@ -3629,13 +3671,22 @@ impl RubbyApp {
                 if let Some(menu) = self.claude_menu.take() {
                     self.claude_links
                         .retain(|link| !(link.source == menu.source && link.target == menu.target));
-                    self.set_notice("Claude link removed.".into());
+                    let name = menu.target_name;
+                    self.set_notice(format!("{name} link removed."));
                 }
             }
             ClaudeMenuAction::SelectTarget(target) => {
+                let target_name = self
+                    .pane_any(target)
+                    .and_then(|pane| {
+                        claude_link::share_target_name(&claude_link::PaneMeta::from_pane(pane))
+                    })
+                    .unwrap_or("agent")
+                    .to_string();
                 if let Some(menu) = self.claude_menu.as_mut() {
                     let source = menu.source;
                     menu.target = target;
+                    menu.target_name = target_name;
                     if let Some(link) = self
                         .claude_links
                         .iter_mut()
@@ -3674,12 +3725,12 @@ impl RubbyApp {
         }
         let payload = claude_link::build_payload(&body, source.cwd.as_deref(), menu.include_meta);
         let Some(target) = self.pane_any(menu.target) else {
-            self.set_notice("The Claude pane is no longer open.".into());
+            self.set_notice(format!("The {} pane is no longer open.", menu.target_name));
             self.claude_menu = None;
             return;
         };
         if target.exited {
-            self.set_notice("The Claude pane has exited.".into());
+            self.set_notice(format!("The {} pane has exited.", menu.target_name));
             return;
         }
         let mut bytes = target.terminal.encode_paste(&payload);
@@ -3687,12 +3738,20 @@ impl RubbyApp {
             bytes.push(b'\r');
         }
         self.send_pane_input(menu.target, bytes);
+        let target_name = menu.target_name;
         self.claude_menu = None;
         self.set_notice(if used_selection {
-            "Sent selected text to Claude.".into()
+            format!("Sent selected text to {target_name}.")
         } else {
-            format!("Sent the last {count} lines to Claude.")
+            format!("Sent the last {count} lines to {target_name}.")
         });
+    }
+
+    fn open_project_in_editor(&mut self, cwd: &str) {
+        match links::open_folder(Path::new(cwd), &self.saved.editor_command) {
+            Ok(message) => self.set_notice(message),
+            Err(err) => self.set_notice(err),
+        }
     }
 
     fn paint_main_column(&mut self, ui: &mut egui::Ui) {
@@ -3801,6 +3860,7 @@ impl RubbyApp {
                     }
                     let show_cursor = cursor_visible && *pane_id == focused_id;
                     self.paint_grid(ui, *rect, &snapshot, show_cursor);
+                    let row_maps = crate::bidi::maps_for_snapshot(&snapshot);
                     let offset = self
                         .workspace
                         .tabs
@@ -3820,6 +3880,7 @@ impl RubbyApp {
                             offset,
                             &self.search.matches,
                             self.search.current_match(),
+                            &row_maps,
                         );
                     }
                     if exited {
@@ -3883,14 +3944,15 @@ impl RubbyApp {
                 }
                 if let Some((id, hit)) = &self.hovered_link
                     && *id == *pane_id
-                    && let Some(offset) = self
+                    && let Some(pane) = self
                         .workspace
                         .tabs
                         .get(*tab_index)
                         .and_then(|tab| tab.terminal_tab())
                         .and_then(|term| term.pane(*pane_id))
-                        .map(|pane| pane.terminal.display_offset())
                 {
+                    let offset = pane.terminal.display_offset();
+                    let row_maps = crate::bidi::maps_for_snapshot(&pane.terminal.snapshot());
                     search_ui::paint_link_underline(
                         ui,
                         *rect,
@@ -3898,6 +3960,7 @@ impl RubbyApp {
                         pane_content_origin(*rect),
                         offset,
                         &hit.cells,
+                        &row_maps,
                     );
                     ui.ctx().request_repaint();
                 }
@@ -3966,7 +4029,6 @@ impl RubbyApp {
                 }
             }
         }
-
     }
 }
 
@@ -4072,7 +4134,10 @@ impl RubbyApp {
                 let panes: Vec<(u64, Rect)> = rects;
 
                 if ui.input(|i| {
-                    i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::F)
+                    i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt
+                        && i.key_pressed(Key::F)
                 }) {
                     self.search.open_for(focused_id);
                     self.refresh_search_matches();
@@ -4130,6 +4195,7 @@ impl RubbyApp {
                         }
                         let show_cursor = cursor_visible && *pane_id == focused_id;
                         self.paint_grid(ui, *rect, &snapshot, show_cursor);
+                        let row_maps = crate::bidi::maps_for_snapshot(&snapshot);
                         let offset = self.detached_sessions[index]
                             .tab
                             .terminal_tab()
@@ -4147,6 +4213,7 @@ impl RubbyApp {
                                 offset,
                                 &self.search.matches,
                                 self.search.current_match(),
+                                &row_maps,
                             );
                         }
                         if exited {

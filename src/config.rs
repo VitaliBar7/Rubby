@@ -82,6 +82,7 @@ pub struct AppConfig {
     pub scrollback_lines: usize,
     pub opacity: f32,
     pub sidebar_open: bool,
+    pub editor_command: String,
 }
 
 impl Default for AppConfig {
@@ -96,6 +97,7 @@ impl Default for AppConfig {
             scrollback_lines: 10_000,
             opacity: 1.0,
             sidebar_open: true,
+            editor_command: default_editor(),
         }
     }
 }
@@ -133,6 +135,10 @@ impl AppConfig {
         if self.default_shell.is_empty() {
             self.default_shell = default_shell();
         }
+        self.editor_command = self.editor_command.trim().to_string();
+        if self.editor_command.is_empty() {
+            self.editor_command = default_editor();
+        }
         self
     }
 }
@@ -155,6 +161,30 @@ fn fallback_config_dir() -> PathBuf {
         return PathBuf::from(home).join(".config");
     }
     PathBuf::from(".")
+}
+
+pub fn default_editor() -> String {
+    "cursor".into()
+}
+
+pub fn editor_label(command: &str) -> String {
+    let stem = PathBuf::from(command.trim())
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+        .trim()
+        .to_string();
+    if stem.eq_ignore_ascii_case("cursor") {
+        "Cursor".into()
+    } else if stem.eq_ignore_ascii_case("code") {
+        "VS Code".into()
+    } else if stem.eq_ignore_ascii_case("code-insiders") {
+        "VS Code Insiders".into()
+    } else if stem.is_empty() {
+        "Cursor".into()
+    } else {
+        stem
+    }
 }
 
 pub fn default_shell() -> String {

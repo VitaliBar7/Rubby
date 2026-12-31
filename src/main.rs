@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bidi;
 mod claude_link;
 mod clipboard;
 mod config;

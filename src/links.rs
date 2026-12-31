@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::editor_label;
 use crate::terminal::{DetectedLink, LinkHit, LogicalLine};
 
 pub fn link_at_grid(lines: &[LogicalLine], line: i32, col: usize) -> Option<LinkHit> {
@@ -49,7 +50,7 @@ pub fn detect_links(line: &LogicalLine) -> Vec<LinkHit> {
     hits
 }
 
-pub fn open_link(link: &DetectedLink, cwd: Option<&str>) -> Result<String, String> {
+pub fn open_link(link: &DetectedLink, cwd: Option<&str>, editor: &str) -> Result<String, String> {
     match link {
         DetectedLink::Url(url) => {
             open_url(url)?;
@@ -57,13 +58,23 @@ pub fn open_link(link: &DetectedLink, cwd: Option<&str>) -> Result<String, Strin
         }
         DetectedLink::File { path, line, column } => {
             let resolved = resolve_path(path, cwd);
-            open_in_editor(&resolved, *line, *column)?;
+            open_in_editor(&resolved, *line, *column, editor)?;
+            let editor_name = editor_label(editor);
             Ok(match line {
-                Some(line) => format!("Opened {}:{}", resolved.display(), line),
-                None => format!("Opened {}", resolved.display()),
+                Some(line) => format!("Opened {}:{line} in {editor_name}", resolved.display()),
+                None => format!("Opened {} in {editor_name}", resolved.display()),
             })
         }
     }
+}
+
+pub fn open_folder(path: &Path, editor: &str) -> Result<String, String> {
+    spawn_editor(editor, &[path.display().to_string()])?;
+    Ok(format!(
+        "Opened {} in {}",
+        path.display(),
+        editor_label(editor)
+    ))
 }
 
 fn match_url(chars: &[char], start: usize) -> Option<(usize, DetectedLink)> {
@@ -251,22 +262,65 @@ fn open_url(url: &str) -> Result<(), String> {
     spawn_open(url)
 }
 
-fn open_in_editor(path: &Path, line: Option<u32>, column: Option<u32>) -> Result<(), String> {
+fn open_in_editor(
+    path: &Path,
+    line: Option<u32>,
+    column: Option<u32>,
+    editor: &str,
+) -> Result<(), String> {
     let spec = match (line, column) {
         (Some(line), Some(column)) => format!("{}:{line}:{column}", path.display()),
         (Some(line), None) => format!("{}:{line}", path.display()),
         _ => path.display().to_string(),
     };
-    for editor in editor_commands() {
-        if Command::new(editor).arg("--goto").arg(&spec).spawn().is_ok() {
-            return Ok(());
-        }
+    if line.is_some() {
+        spawn_editor(editor, &[goto_flag(editor).to_string(), spec])
+    } else {
+        spawn_editor(editor, &[spec])
     }
-    spawn_open(&path.display().to_string())
 }
 
-fn editor_commands() -> &'static [&'static str] {
-    &["cursor", "code", "code-insiders"]
+fn goto_flag(editor: &str) -> &'static str {
+    let name = Path::new(editor)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(editor)
+        .to_ascii_lowercase();
+    if name.contains("cursor") {
+        "-g"
+    } else {
+        "--goto"
+    }
+}
+
+fn spawn_editor(editor: &str, args: &[String]) -> Result<(), String> {
+    let editor = editor.trim();
+    if editor.is_empty() {
+        return Err("No editor command is configured.".into());
+    }
+    let mut candidates = vec![editor.to_string()];
+    #[cfg(windows)]
+    {
+        let path = Path::new(editor);
+        if path.extension().is_none() && !editor.contains(['/', '\\']) {
+            candidates.push(format!("{editor}.cmd"));
+            candidates.push(format!("{editor}.exe"));
+        }
+    }
+    let mut last_err = None;
+    for candidate in candidates {
+        match Command::new(&candidate).args(args).spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(format!(
+        "Could not open in {}: {}",
+        editor_label(editor),
+        last_err
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "editor command failed".into())
+    ))
 }
 
 fn spawn_open(target: &str) -> Result<(), String> {
@@ -352,5 +406,13 @@ mod tests {
     fn ignores_clock_times() {
         let hits = detect_links(&logical("started at 12:30:01"));
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn cursor_uses_dash_g_and_vscode_uses_goto() {
+        assert_eq!(goto_flag("cursor"), "-g");
+        assert_eq!(goto_flag("cursor.cmd"), "-g");
+        assert_eq!(goto_flag("code"), "--goto");
+        assert_eq!(goto_flag(r"C:\Tools\code.exe"), "--goto");
     }
 }

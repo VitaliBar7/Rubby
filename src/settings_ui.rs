@@ -59,7 +59,7 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Self::Appearance => "Theme, type, cursor, and window transparency.",
-            Self::Terminal => "History and session behavior for every pane.",
+            Self::Terminal => "History, editor, and session behavior for every pane.",
             Self::Profiles => "Default shell for new sessions.",
             Self::Shortcuts => "Keyboard shortcuts available in Rubby.",
         }
@@ -330,12 +330,9 @@ fn paint_appearance(ui: &mut egui::Ui, draft: &mut AppConfig) {
                 "Opacity",
                 Some("Window background transparency."),
                 |ui| {
-                    paint_slider(
-                        ui,
-                        &mut draft.opacity,
-                        MIN_OPACITY..=1.0,
-                        |value| format!("{value:.2}"),
-                    );
+                    paint_slider(ui, &mut draft.opacity, MIN_OPACITY..=1.0, |value| {
+                        format!("{value:.2}")
+                    });
                 },
             );
         });
@@ -358,6 +355,20 @@ fn paint_terminal(ui: &mut egui::Ui, draft: &mut AppConfig) {
                     {
                         draft.scrollback_lines = scrollback.max(0) as usize;
                     }
+                },
+            );
+            setting_row(
+                ui,
+                "Editor command",
+                Some(
+                    "CLI used for Ctrl+click file links and Open in Editor. Default is cursor. Use code or another editor if you prefer.",
+                ),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.editor_command)
+                            .hint_text("cursor")
+                            .desired_width(control_width(ui)),
+                    );
                 },
             );
         });
@@ -433,14 +444,29 @@ fn paint_shortcuts(ui: &mut egui::Ui) {
         (format!("{command}+,"), "Open or focus Settings"),
         (format!("{command}+Shift+T"), "New session"),
         ("Ctrl+B".into(), "Toggle the projects sidebar"),
-        ("Ctrl+C".into(), "Copy the terminal selection, or interrupt if nothing is selected"),
-        ("Ctrl+V".into(), "Paste clipboard text into the focused pane"),
-        ("Ctrl+Shift+V".into(), "Paste clipboard text into the focused pane"),
+        (
+            "Ctrl+C".into(),
+            "Copy the terminal selection, or interrupt if nothing is selected",
+        ),
+        (
+            "Ctrl+V".into(),
+            "Paste clipboard text into the focused pane",
+        ),
+        (
+            "Ctrl+Shift+V".into(),
+            "Paste clipboard text into the focused pane",
+        ),
         ("Ctrl+F".into(), "Search the focused pane scrollback"),
         ("F3 / Shift+F3".into(), "Next or previous search match"),
         ("Ctrl+Shift+P".into(), "Open the command palette"),
-        ("Ctrl+click".into(), "Open a URL or file:line link"),
-        ("Split link".into(), "Link a pane to Claude and share context"),
+        (
+            "Ctrl+click".into(),
+            "Open a URL or file:line link in the configured editor",
+        ),
+        (
+            "Split link".into(),
+            "Link a pane to Claude or Cursor and share context",
+        ),
         ("Drag split".into(), "Resize panes by dragging the divider"),
         ("Ctrl+Tab".into(), "Next tab"),
         ("Ctrl+Shift+Tab".into(), "Previous tab"),
@@ -450,7 +476,10 @@ fn paint_shortcuts(ui: &mut egui::Ui) {
         ("Ctrl+Shift+Delete".into(), "Close focused pane"),
         ("Alt+Delete".into(), "Close focused pane"),
         ("Detach".into(), "Move the current tab into a new window"),
-        ("Esc".into(), "Close Settings, search, palette, or the profile picker"),
+        (
+            "Esc".into(),
+            "Close Settings, search, palette, or the profile picker",
+        ),
     ];
 
     let stacked = ui.available_width() < STACK_BELOW;
@@ -460,10 +489,8 @@ fn paint_shortcuts(ui: &mut egui::Ui) {
             for (keys, action) in rows {
                 ui.label(RichText::new(keys).monospace().strong());
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(action).color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
+                    egui::Label::new(RichText::new(action).color(ui.visuals().weak_text_color()))
+                        .wrap(),
                 );
                 ui.add_space(8.0);
             }

@@ -32,11 +32,18 @@ const AGENT_DOT: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x4A);
 pub enum SidebarAction {
     None,
     OpenProject { cwd: String },
+    OpenProjectInEditor { cwd: String },
     FocusPane { pane_id: u64 },
     SaveLayout,
     LoadLayout { id: String },
     DeleteLayout { id: String },
     RenameLayout { id: String, name: String },
+}
+
+enum ProjectRowAction {
+    None,
+    Open,
+    OpenInEditor,
 }
 
 #[derive(Clone)]
@@ -107,6 +114,7 @@ pub fn show(
     detached: &[&Pane],
     layouts: &[SavedLayout],
     active_layout_id: Option<&str>,
+    editor_label: &str,
     height: f32,
     opacity: f32,
 ) -> SidebarAction {
@@ -135,10 +143,18 @@ pub fn show(
                     .show(ui, |ui| {
                         ui.set_min_width(SIDEBAR_W);
                         for project in &projects {
-                            if paint_project_row(ui, project) {
-                                action = SidebarAction::OpenProject {
-                                    cwd: project.cwd.clone(),
-                                };
+                            match paint_project_row(ui, project, editor_label) {
+                                ProjectRowAction::Open => {
+                                    action = SidebarAction::OpenProject {
+                                        cwd: project.cwd.clone(),
+                                    };
+                                }
+                                ProjectRowAction::OpenInEditor => {
+                                    action = SidebarAction::OpenProjectInEditor {
+                                        cwd: project.cwd.clone(),
+                                    };
+                                }
+                                ProjectRowAction::None => {}
                             }
                         }
                     });
@@ -510,7 +526,7 @@ fn paint_empty(ui: &mut egui::Ui, label: &str) {
     );
 }
 
-fn paint_project_row(ui: &mut egui::Ui, row: &ProjectRow) -> bool {
+fn paint_project_row(ui: &mut egui::Ui, row: &ProjectRow, editor_label: &str) -> ProjectRowAction {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(SIDEBAR_W, ROW_H), Sense::click());
     paint_row_bg(ui, rect, row.selected, response.hovered());
     let dot = if row.active { ACTIVE_DOT } else { IDLE_DOT };
@@ -548,7 +564,20 @@ fn paint_project_row(ui: &mut egui::Ui, row: &ProjectRow) -> bool {
     if response.hovered() {
         response.clone().on_hover_text(&row.cwd);
     }
-    response.clicked()
+    let mut open_in_editor = false;
+    response.context_menu(|ui| {
+        if ui.button(format!("Open in {editor_label}")).clicked() {
+            open_in_editor = true;
+            ui.close();
+        }
+    });
+    if open_in_editor {
+        ProjectRowAction::OpenInEditor
+    } else if response.clicked() {
+        ProjectRowAction::Open
+    } else {
+        ProjectRowAction::None
+    }
 }
 
 fn paint_session_row(ui: &mut egui::Ui, row: &SessionRow) -> bool {
@@ -642,6 +671,7 @@ fn agent_name(value: &str) -> Option<String> {
         ("aider", "aider"),
         ("gemini", "gemini"),
         ("cursor-agent", "cursor"),
+        ("cursor agent", "cursor"),
         ("copilot", "copilot"),
     ];
     AGENTS.iter().find_map(|(needle, label)| {
@@ -805,5 +835,13 @@ mod tests {
     #[test]
     fn folder_name_uses_last_component() {
         assert_eq!(folder_name(r"C:\Users\Helpdesk\Desktop\Rubby"), "Rubby");
+    }
+
+    #[test]
+    fn detects_cursor_agent_and_claude() {
+        assert_eq!(agent_name("cursor-agent").as_deref(), Some("cursor"));
+        assert_eq!(agent_name("Cursor Agent").as_deref(), Some("cursor"));
+        assert_eq!(agent_name("claude").as_deref(), Some("claude"));
+        assert_eq!(agent_name("cmd.exe"), None);
     }
 }
